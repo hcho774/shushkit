@@ -1,0 +1,32 @@
+{
+  "_doc": "Single source of truth for Shushkit's field-keep policy (DEFAULT-DENY). The masking engine (shushkit-mask) loads them at runtime. Match is on the normalized key: lowercase, letters+digits only.",
+
+  "core_keep": [
+    "date", "order_date", "created_at", "updated_at",
+    "time", "service_time", "appointment_time", "appt_time", "start_time", "end_time",
+    "booking_time", "checkin", "checkout", "check_in", "check_out", "time_slot", "slot",
+    "duration", "minutes", "length", "timestamp", "datetime",
+    "year", "month", "day", "week", "hour",
+    "total", "amount", "subtotal", "tax", "price", "unit_price", "tip", "gratuity",
+    "discount", "coupon", "qty", "quantity", "count", "rating", "status", "currency",
+    "card_last4"
+  ],
+
+  "descriptive_keep": [
+    "items", "item", "product", "sku", "service", "service_name", "category", "type",
+    "brand", "brand_name", "variant", "variant_name", "plan", "plan_name", "tier",
+    "label", "tag", "department", "channel", "source", "payment_method", "method",
+    "store", "branch", "location", "room", "room_type", "seat", "table", "zone", "area",
+    "floor", "color", "size", "option", "gender", "age", "title", "rank", "capacity"
+  ],
+
+  "keep_suffix": ["date", "datetime", "time", "timestamp", "type", "status", "gender", "utc"],
+  "suffix_block": ["birth", "dob"],
+
+  "keep_name_bases": [
+    "service", "room", "product", "item", "store", "category", "brand", "plan", "variant",
+    "package", "class", "group", "type", "department", "channel", "event", "tag", "file",
+    "menu", "dish", "treatment", "amenity", "facility", "resource", "location", "branch",
+    "zone", "area", "table", "seat", "unit", "role", "status", "payment", "method"
+  ]
+}

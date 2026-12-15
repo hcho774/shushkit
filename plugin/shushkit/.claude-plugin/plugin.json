@@ -1,0 +1,10 @@
+{
+  "name": "shushkit",
+  "displayName": "Shushkit",
+  "version": "0.8.0",
+  "description": "Local, zero-telemetry PII masking for AI coding agents. A hook masks dev-server/terminal output and blocks reads of secret files (.env, keys, credentials); the bundled shushkit-mcp proxy masks DB/browser MCP tool results; an optional local gateway masks everything else on its way to the model — so the agent sees ⟦tokens⟧, never real names, emails, phones, ids or secrets. Same tokens across channels; you still read real values locally. No dependencies: stdlib Python, instant.",
+  "author": { "name": "hcho774" },
+  "homepage": "https://github.com/hcho774/shushkit",
+  "repository": "https://github.com/hcho774/shushkit",
+  "keywords": ["pii", "privacy", "masking", "redaction", "security", "logs"]
+}

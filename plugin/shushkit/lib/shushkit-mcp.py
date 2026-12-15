@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 hcho774
+"""shushkit-mcp — a transparent MCP masking proxy (Shushkit for coding agents, channel #2).
+
+Put it in front of ANY stdio MCP server (postgres, playwright, filesystem, …). It relays JSON-RPC
+both ways unchanged, EXCEPT it masks PII in tool-call / resource-read RESULTS before they reach the
+agent — so DB rows, scraped pages and file contents arrive at the AI platform as ⟦tokens⟧, never
+real names/emails/phones. The hook (channel #1) already covers terminal/log stdout; this covers the
+MCP tool-result channel the hook can't see (an agent querying your prod DB via a Postgres MCP).
+
+Tokens are the SAME content-keyed scheme as the rest of Shushkit, so "Maria Hernandez" in a DB row
+masks to the exact token it gets in your logs — events correlate across channels. The token->value
+map stays local (~/.shushkit/stream-map.json) so only you can unmask.
+
+Wrap your existing MCP by prefixing its command with `shushkit-mcp --`:
+
+  BEFORE  "postgres": {"command":"npx","args":["-y","@modelcontextprotocol/server-postgres","$URL"]}
+  AFTER   "postgres": {"command":"shushkit-mcp",
+                       "args":["--","npx","-y","@modelcontextprotocol/server-postgres","$URL"]}
+
+Everything after `--` is the real downstream server; shushkit-mcp spawns it and proxies it.
+
+Zero dependencies (stdlib only). Honors ~/.shushkit/config.json / .shushkit.json (level, keep, mask):
+masks DB-style JSON by DEFAULT-DENY field policy (keep dates/amounts/counts/status/descriptive
+names; mask identities, ids, emails, free text), and free-text results with regex + field detection.
+"""
+import base64
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _find(name, extra=()):
+    for d in (_HERE, os.path.join(_HERE, ".."), os.path.join(_HERE, "..", "app"),
+              os.path.join(_HERE, "..", "core")) + tuple(os.path.join(_HERE, e) for e in extra):
+        p = os.path.normpath(os.path.join(d, name))
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _load_masker():
+    p = _find("shushkit-mask.py")
+    if not p:
+        sys.stderr.write("shushkit-mcp: cannot find shushkit-mask.py (shared engine)\n")
+        sys.exit(2)
+    spec = importlib.util.spec_from_file_location("shushkit_mask", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+MS = _load_masker()        # the one detection engine: fields, tables, patterns, names, tokens
+
+
+def _mask_strings(obj, text, raw=("uri", "name", "type", "mimeType", "role", "method", "id", "jsonrpc")):
+    """Mask every string, as plain text, except protocol fields."""
+    if isinstance(obj, str):
+        return text(obj)
+    if isinstance(obj, list):
+        return [_mask_strings(v, text) for v in obj]
+    if isinstance(obj, dict):
+        return {k: v if k in raw else _mask_strings(v, text) for k, v in obj.items()}
+    return obj
+
+
+def _mask_content(b, block_text, text):
+    """One content block, or a resource: JSON text by field, other strings as text, images left alone."""
+    if not isinstance(b, dict):
+        return _mask_strings(b, text)
+    out = {}
+    for k, v in b.items():
+        if k == "text" and isinstance(v, str):
+            out[k] = block_text(v)
+        elif k in ("resource", "content") and isinstance(v, (dict, list)):
+            out[k] = [_mask_content(x, block_text, text) for x in v] if isinstance(v, list) else _mask_content(v, block_text, text)
+        elif k == "data":
+            out[k] = v                                  # image / audio bytes
+        elif k == "blob" and isinstance(v, str):
+            try:                                        # a text file sent as base64
+                plain = base64.b64decode(v, validate=True).decode("utf-8")
+                out[k] = base64.b64encode(block_text(plain).encode("utf-8")).decode()
+            except ValueError:
+                out[k] = v
+        else:
+            out[k] = v if k in ("uri", "name", "type", "mimeType", "role") else _mask_strings(v, text)
+    return out
+
+
+# replies that describe the server itself; the agent needs them exactly as they are
+_PROTOCOL = {"initialize", "ping", "tools/list", "logging/setLevel", "resources/templates/list", "prompts/list"}
+
+
+def _mask_result(result, mapping, rev, keep_res, mask_res):
+    block_text = lambda t: MS.mask_block(t, mapping, rev, mask_res, keep_res)
+    text = lambda t: MS.mask_text(t, mapping, rev, mask_res, keep_res)
+    if not isinstance(result, dict):
+        return _mask_strings(result, text)
+    out = {}
+    for k, v in result.items():
+        if k in ("content", "contents", "messages") and isinstance(v, list):
+            out[k] = [_mask_content(b, block_text, text) for b in v]
+        elif k == "structuredContent" and isinstance(v, (dict, list)):
+            out[k] = MS.mask_json(v, mapping, rev, mask_res, keep_res)
+        else:
+            out[k] = _mask_strings(v, text)
+    return out
+
+
+def _pump(src, dst):
+    for chunk in iter(lambda: src.readline(), b""):
+        dst.write(chunk)
+        dst.flush()
+
+
+def main():
+    args = sys.argv[1:]
+    down = args[args.index("--") + 1:] if "--" in args else args
+    if not down:
+        sys.stderr.write("shushkit-mcp: usage: shushkit-mcp -- <downstream mcp command ...>\n")
+        sys.exit(2)
+
+    cfg = MS._load_config([])
+    level = cfg.get("level", "standard")
+    reversible = cfg.get("reversible", True)
+    mask_res, keep_res = MS.setup(cfg, level)
+
+    proc = subprocess.Popen(down, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr)
+
+    def _pump_close(src, dst):                   # relay then signal EOF so the child can exit
+        _pump(src, dst)
+        try:
+            dst.close()
+        except OSError:
+            pass
+
+    if level == "off":                           # pure passthrough, no parsing
+        threading.Thread(target=_pump_close, args=(sys.stdin.buffer, proc.stdin), daemon=True).start()
+        _pump(proc.stdout, sys.stdout.buffer)
+        sys.exit(proc.wait())
+
+    mp = os.path.expanduser("~/.shushkit/stream-map.json")
+    mapping, rev = MS._load_map(mp)
+    pending = {}                                  # json-rpc id -> method (tools/call | resources/read)
+
+    def upstream():                               # agent -> downstream: note which ids are tool calls
+        for raw in iter(sys.stdin.buffer.readline, b""):
+            try:
+                msg = json.loads(raw)
+                for q in msg if isinstance(msg, list) else [msg]:
+                    if isinstance(q, dict) and "method" in q and "id" in q:
+                        pending[str(q["id"])] = q["method"]
+            except (ValueError, TypeError):
+                pass
+            proc.stdin.write(raw)
+            proc.stdin.flush()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=upstream, daemon=True).start()
+
+    text = lambda t: MS.mask_text(t, mapping, rev, mask_res, keep_res)
+
+    def one(msg):                                 # a single message from the server
+        if not isinstance(msg, dict):
+            return _mask_strings(msg, text)
+        if "method" in msg:                       # a notification, or a request to the agent (sampling, elicitation)
+            return {**msg, "params": _mask_strings(msg["params"], text)} if "params" in msg else msg
+        asked = pending.pop(str(msg.get("id")), None)
+        if "error" in msg:                        # "duplicate entry 'maria@…' for key …"
+            msg = {**msg, "error": _mask_strings(msg["error"], text)}
+        if "result" in msg and asked not in _PROTOCOL:
+            msg = {**msg, "result": _mask_result(msg["result"], mapping, rev, keep_res, mask_res)}
+        return msg
+
+    for raw in iter(proc.stdout.readline, b""):   # downstream -> agent
+        before, msg = len(mapping), None
+        try:
+            line = raw.decode("utf-8", "replace")
+            try:
+                msg = json.loads(line)
+            except ValueError:                    # stray output, not a message
+                out = text(line.rstrip("\r\n")) + "\n"
+            else:
+                out = json.dumps([one(m) for m in msg] if isinstance(msg, list) else one(msg), ensure_ascii=False) + "\n"
+            out = out.encode("utf-8", "replace")
+        except Exception as e:                    # fail closed: never forward a result we couldn't mask
+            sys.stderr.write(f"shushkit-mcp: withheld a result that could not be masked ({type(e).__name__})\n")
+            if not (isinstance(msg, dict) and "id" in msg):
+                continue
+            out = (json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32603, "message": "Shushkit withheld this result: it could not be masked."}}) + "\n").encode()
+        if reversible and len(mapping) != before:
+            MS._save_map(mp, mapping)
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+    sys.exit(proc.wait())
+
+
+if __name__ == "__main__":
+    main()

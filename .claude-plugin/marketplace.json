@@ -1,0 +1,14 @@
+{
+  "name": "shushkit",
+  "owner": { "name": "hcho774" },
+  "metadata": {
+    "description": "Shushkit — local, zero-telemetry PII masking for AI coding agents."
+  },
+  "plugins": [
+    {
+      "name": "shushkit",
+      "source": "./plugin/shushkit",
+      "description": "Mask PII in the logs/output your AI coding agent reads. The agent sees ⟦tokens⟧; you see real values locally. No dependencies."
+    }
+  ]
+}

@@ -1,0 +1,1388 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 hcho774
+"""shushkit-mask — stream PII masking for logs / command output (Shushkit for coding agents).
+
+Pipe a backend's stdout through it so the log file — and anything that reads it (your background
+grep loop, the AI agent) — only ever sees ⟦tokens⟧, never real names/emails/phones. Same value ->
+same token across the stream, so events still correlate. The token->value map stays local so only
+you can unmask.
+
+  yarn start 2>&1 | shushkit-mask > /tmp/api.log     # mask at the source
+  cat masked.txt | shushkit-mask --unmask            # restore real values (local only)
+  shushkit-mask --scrub /tmp/old.log                 # retroactively mask an existing file/dir
+
+ZERO dependencies: pure Python stdlib. This file is the ONE detection engine; the MCP proxy imports
+it, so a fix here fixes every channel. It finds PII four ways:
+  1. fields     customer="…", {"customerName":"…"}, escaped JSON, phone_number: …, 고객명: …
+  2. tables     mysql / psql / CSV / TSV output, by column header (unknown text columns are masked)
+  3. patterns   emails, phones, cards (Luhn), SSNs, IPs, JWTs, API keys, DB-URL passwords
+  4. names      first + last name in plain text, from a bundled US Census dictionary (names.txt)
+
+Tokens are HMAC-SHA256 with a random key created on this machine (~/.shushkit/key), so a token
+cannot be turned back into a phone number by hashing every possible number.
+
+Options:
+  --unmask           swap ⟦tokens⟧ back to real values using the saved map
+  --map PATH         map file (default ~/.shushkit/stream-map.json)
+  --level L          off | standard | strict   (overrides config). strict also masks UUIDs, long hex,
+                     and every quoted JSON field in a log that isn't known to be safe
+  --config PATH      .shushkit.json (else discovered from cwd up, then ~/.shushkit/config.json)
+  --ner              also run the Presidio NER engine for names in free prose (optional, slower)
+  --run COMMAND…     run a program with its output masked; keeps its exit code, signals and stderr
+  --scrub PATH       retroactively mask a file or directory; writes <file>.masked (--in-place to overwrite)
+"""
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+import warnings
+
+try:
+    import fcntl
+except ImportError:                              # Windows: no advisory locks
+    fcntl = None
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+TOKEN_RE = re.compile(r"⟦[A-Z]+-PII-[0-9a-f]{8}⟧")
+
+
+def _norm(s):
+    return "".join(c for c in s.lower() if c.isalnum())
+
+
+def _find(name):
+    for d in (_HERE, os.path.join(_HERE, "..", "core")):
+        p = os.path.normpath(os.path.join(d, name))
+        if os.path.exists(p):
+            return p
+    return None
+
+
+# ───────────────────────── tokens + local state ─────────────────────────
+_KEY = None
+
+
+def _key():
+    """Per-machine random secret. Created once (0600); never leaves this computer."""
+    global _KEY
+    if _KEY is not None:
+        return _KEY
+    p = os.path.expanduser("~/.shushkit/key")
+    try:
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        if not os.path.exists(p):                # write aside, then link: readers never see a partial key
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p))
+            with os.fdopen(fd, "w") as f:
+                f.write(os.urandom(32).hex())
+            try:
+                os.link(tmp, p)
+            except FileExistsError:
+                pass                             # another process won the race; use its key
+            finally:
+                os.unlink(tmp)
+        with open(p) as f:
+            k = bytes.fromhex(f.read().strip())
+        if len(k) < 16:
+            raise ValueError("key too short")
+        _KEY = k
+    except (OSError, ValueError) as e:
+        sys.stderr.write(f"[shushkit] cannot use {p} ({e}); using a temporary key for this run\n")
+        _KEY = os.urandom(32)
+    return _KEY
+
+
+def _digest(val, i=0):
+    msg = "ENTITY_PII|" + val + (f"#{i}" if i else "")
+    h = hmac.new(_key(), msg.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()[:8]
+    return f"⟦ENTITY-PII-{h}⟧"
+
+
+def _tok(val, mapping, rev):
+    """Same value -> same token on this machine, in every channel; guaranteed unique."""
+    if val in rev:
+        return rev[val]
+    i = 0
+    while True:
+        ph = _digest(val, i)
+        if ph not in mapping or mapping[ph] == val:
+            mapping[ph] = val
+            rev[val] = ph
+            return ph
+        i += 1
+
+
+def _load_map(mp):
+    """(mapping, rev). Tokens made before the keyed scheme stay in `mapping` so old logs still
+    unmask, but are left out of `rev` so they are never issued again."""
+    mapping = {}
+    try:
+        with open(mp, encoding="utf-8") as f:
+            mapping = {k: v for k, v in json.load(f).items() if isinstance(k, str) and isinstance(v, str)}
+    except (OSError, ValueError, AttributeError):
+        pass
+    rev = {v: k for k, v in mapping.items() if any(_digest(v, i) == k for i in range(3))}
+    return mapping, rev
+
+
+def _save_map(mp, mapping):
+    """Merge into the map on disk under a lock: several maskers (hook, MCP proxies) share this file.
+    Atomic replace, readable only by the owner — it holds every real value."""
+    d = os.path.dirname(mp) or "."
+    lock = None
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        if fcntl:
+            lock = open(mp + ".lock", "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(mp, encoding="utf-8") as f:
+                merged = {**json.load(f), **mapping}
+        except (OSError, ValueError, TypeError):
+            merged = dict(mapping)
+        fd, tmp = tempfile.mkstemp(dir=d)        # mkstemp is 0600
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(merged, f)
+        os.replace(tmp, mp)
+    except OSError as e:
+        sys.stderr.write(f"[shushkit] cannot save the unmask map: {e}\n")
+    finally:
+        if lock:
+            lock.close()
+
+
+# ───────────────────────── field policy ─────────────────────────
+def _load_rules():
+    try:
+        with open(_find("mask-rules.json") or "", encoding="utf-8") as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return set(), set(), set(), (), ()
+    n = lambda k: {_norm(x) for x in r.get(k, [])}
+    return (n("core_keep"), n("descriptive_keep"), n("keep_name_bases"),
+            tuple(r.get("keep_suffix", [])), tuple(r.get("suffix_block", [])))
+
+
+_CORE, _DESC, _BASES, _SUF, _BLK = _load_rules()
+_MASK_FIELDS, _KEEP_FIELDS = set(), set()        # per-user field overrides (normalized), set from config
+_STRICT_FIELDS = False                           # strict: unknown quoted JSON fields in logs are masked
+
+
+def set_fields(mask_fields=(), keep_fields=()):
+    _MASK_FIELDS.clear()
+    _KEEP_FIELDS.clear()
+    _MASK_FIELDS.update(_norm(k) for k in _as_list(mask_fields))
+    _KEEP_FIELDS.update(_norm(k) for k in _as_list(keep_fields))
+
+
+_w = lambda s: set(s.split())
+_PERSON = _w("customer client guest patient member user username employee staff recipient sender holder "
+             "contact payer payee buyer subscriber applicant tenant student cardholder beneficiary passenger")
+_NAMEY = _w("firstname lastname fullname middlename surname nickname maidenname givenname familyname "
+            "realname displayname username customername")
+_NAME_PRE = _w("first last full middle given family maiden real display nick legal preferred")
+_CONTACT = _w("email mail emailaddress phone phonenumber mobile telephone tel cell cellphone fax address "
+              "street streetaddress zipcode postcode postalcode zip")
+_IDNUM = _w("ssn sin passport dob birth birthday birthdate dateofbirth driverlicense taxid nationalid iban "
+            "cardnumber cardno ccnumber pan cvv cvc accountnumber routingnumber")
+_SECRET = _w("password passwd pwd passphrase secret token jwt apikey accesskey secretkey privatekey "
+             "credential credentials authorization cookie")
+_KO = re.compile(r"(?:고객|회원|환자|예약자|수신자|발신자|담당자|주문자|보호자|직원)(?:이름|성함|성명|명)?$|이름$|성명$|성함$|"
+                 r"전화|휴대폰|핸드폰|연락처|주소|이메일|생년월일|생일|주민(?:등록)?번호|여권번호|카드번호|계좌번호|비밀번호")
+# a person/contact word followed by one of these describes the field, not the person
+_TAIL_OK = _w("type status count total agent version at date time timestamp role level plan tier enabled "
+              "required valid verified length limit size index color kind mode state timeout ms format label "
+              "confirmed sent template provider service error errors field fields column columns pattern regex "
+              "schema table group class config options module controller handler created updated deleted "
+              "active exists is has can max min expiry expires expiration ttl usage used pool side engine "
+              "request response event events queue list page model entity repository factory resolver")
+# "<this> name" is the name of a thing
+_THING = _w("file host path database db column function module app application project queue job container "
+            "image key schema index server cluster pod namespace bucket topic task script command env "
+            "environment region domain method component hook route controller model entity worker thread "
+            "process logger week weekday month day quarter station display_mode test suite tool")
+_SPLIT = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+|[^\W\d_a-zA-Z]+")
+
+
+def _words(key):
+    """customerPhone2 -> [customer, phone]; plurals count as their singular (emails -> email)."""
+    ws = [w.lower() for w in _SPLIT.findall(key) if not w.isdigit()]
+    ws = [w for w in ws if len(w) > 1 or not w.isascii()] or ws
+    return [w[:-2] if w.endswith("sses") else w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us"))
+            and w[:-1] not in _SECRET else w for w in ws]
+
+
+def _sensitive(key, _cache={}):
+    """Is a field with this name personal or secret? Returns "" or a kind: name / contact / id /
+    secret / person / user. Works on words, so phone, phone_number, contactPhone1 and __customerName
+    are all recognised without listing them."""
+    nk = _norm(key)
+    if nk in _KEEP_FIELDS:
+        return ""
+    if nk in _MASK_FIELDS:
+        return "user"
+    if key in _cache:
+        return _cache[key]
+    if len(_cache) > 20000:
+        _cache.clear()
+    _cache[key] = r = _classify(key, _words(key))
+    return r
+
+
+def _classify(key, ws):
+    if not ws:
+        return ""
+    if _KO.search(key):
+        return "name" if re.search(r"명$|이름$|성함$|자$|고객$|회원$", key) else "contact"
+    last, flat = ws[-1], "".join(ws)
+    if flat in _IDNUM or any(w in ("ssn", "dob", "birth", "birthday", "birthdate", "passport", "iban", "cvv")
+                             for w in ws) or flat.endswith(("cardnumber", "accountnumber", "routingnumber")):
+        return "id"
+    if last in _TAIL_OK or ws[0] in ("is", "has", "can", "should", "num", "max", "min"):
+        return ""
+    if last in _SECRET or flat in _SECRET or flat.endswith(("apikey", "accesskey", "secretkey", "privatekey")):
+        return "secret"
+    if flat in _NAMEY or last in _NAMEY:
+        return "name"
+    if last == "name" or (last in ("html", "kana", "en", "ko") and "name" in ws):
+        pre = ws[-2] if len(ws) > 1 and last == "name" else ""
+        if pre in _NAME_PRE or pre in _PERSON:
+            return "name"
+        return "" if (pre in _THING or pre in _BASES) else "name"
+    if last in _CONTACT or flat in _CONTACT or (len(ws) > 1 and last in ("number", "no", "line") and
+                                                ws[-2] in _CONTACT):
+        return "contact"
+    if any(w in _PERSON for w in ws):
+        return "person"
+    return ""
+
+
+def keep_field(key, desc=True):
+    """DEFAULT-DENY policy for structured rows: a field shows only if it's a known non-personal
+    dimension (dates, amounts, counts, status, product/room/service names). Unknown -> masked.
+    User config wins."""
+    nk = _norm(str(key))
+    if nk in _KEEP_FIELDS:
+        return True
+    if nk in _MASK_FIELDS:
+        return False
+    if nk in _CORE:
+        return True
+    if nk.endswith(_SUF) and not any(b in nk for b in _BLK):
+        return True
+    return bool(desc and (nk in _DESC or (nk.endswith("name") and nk[:-4] in _BASES)))
+
+
+# tech/log terms that must never be masked as a field value — the agent needs them
+_STOP = _w("ok created accepted nocontent notfound badrequest unauthorized forbidden conflict error warn "
+           "warning info debug trace fatal true false null undefined none nan get post put patch delete head "
+           "options prisma typeerror referenceerror rangeerror syntaxerror exception pm am utc gmt ssn dob "
+           "phone email name address localhost string number boolean object required optional empty unknown "
+           "any void bearer basic redacted yes no missing invalid str int bool date nil")
+
+# ───────────────────────── patterns ─────────────────────────
+_OCT = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+_PII = [
+    re.compile(r"(?<![\w.+-])[\w.+-]{1,128}(?:@|%40)[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}"),                      # email
+    re.compile(r"(?<![\w-])\d{3}-\d{2}-\d{4}(?![\w-])"),                                    # US SSN
+    re.compile(r"(?<![\w-])\d{6}-[1-8]\d{6}(?![\w-])"),                                     # KR resident no.
+    re.compile(r"(?<![\w.])(?:\+?1[-.\s]?)?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])\d{3}[-.\s]\d{4}(?!\w)"),  # US phone
+    re.compile(r"(?<![\w.+-])[2-9]\d{2}[2-9]\d{6}(?![\w.-])"),                              # bare US phone
+    re.compile(r"(?<![\w.-])0\d{1,2}[-. ]\d{3,4}[-. ]\d{4}(?![\w-])"),                      # KR phone
+    re.compile(r"(?<![\w.-])01[016789]\d{7,8}(?![\w-])"),                                   # KR mobile, bare
+    re.compile(r"(?<!\w)\+\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}(?!\w)"),                      # +intl phone
+    re.compile(rf"(?<![\w.])(?<![A-Za-z]/)(?!127\.|0\.0\.0\.0){_OCT}(?:\.{_OCT}){{3}}(?![\w.]*\w)"),      # IPv4
+    re.compile(r"(?<![\w:])(?=[0-9A-Fa-f:]*[0-9A-Fa-f]:)(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?![\w:])"),
+    re.compile(r"(?<![\w:])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){1,5}::?(?:[0-9A-Fa-f]{1,4}:){0,5}"
+               r"[0-9A-Fa-f]{1,4}(?![\w:])(?<=[0-9A-Fa-f])"),                               # IPv6 with ::
+    re.compile(r"\b\d{1,6} (?:[NSEW]\.? )?(?:[A-Z][a-z]+ ){1,3}"
+               r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place)\b\.?"
+               r"(?:,? (?:Apt|Suite|Unit|Ste|#)\.? ?\w+)?"),                                # street address
+]
+# Korean particles attach directly (010-1234-5678로), so only an ASCII letter or digit is a word edge here
+_PII = [re.compile(x.pattern, re.A) for x in _PII]
+_NOBODY = re.compile(r"^git@|^(?:no-?reply|do-?not-?reply)@|@users\.noreply\.github\.com$|"
+                     r"@(?:[\w-]+\.)*(?:example\.(?:com|org|net)|invalid|test|localhost)$", re.I)
+_IPV6 = {_PII[10]}                               # needs "::" (else it's a clock time)
+_INTL = _PII[7]
+_CARD = re.compile(r"(?<![\w.-])[3-6]\d{3}(?:[ -]?\d{4}){2}[ -]?\d{2,4}(?![\w-])|"
+                   r"(?<![\w.-])3[47]\d{2}[ -]?\d{6}[ -]?\d{5}(?![\w-])")
+# secrets: masked at every level (a JWT carries an email; a key is never useful to the agent)
+_SECRETS = [
+    re.compile(r"\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?"),                                  # JWT
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),                                           # AWS key id
+    re.compile(r"\b(?:sk|pk|rk)[-_](?:[A-Za-z]+[-_])*[A-Za-z0-9_-]{16,}"),                  # sk-… / sk_live_…
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[\w-]{10,}|AIza[\w-]{30,})"),
+    re.compile(r"(?<=://)[^:/@\s\"']{1,128}:[^@\s\"']{1,256}(?=@)"),                                    # user:pass@ in URLs
+    re.compile(r"(?i)(?<=\bbearer )[\w.~+/-]{12,}=*"),
+]
+_SECRETS = [re.compile(x.pattern, x.flags & ~re.U | re.A) for x in _SECRETS]
+_CARD = re.compile(_CARD.pattern, re.A)
+# `strict` also scrubs opaque identifiers
+_STRICT = [
+    re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),  # uuid
+    re.compile(r"\b[A-Za-z0-9_-]{18,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),                   # token
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),                                                             # long hex
+]
+
+
+def _luhn(s):
+    d = [int(c) for c in s if c.isdigit()]
+    if not 14 <= len(d) <= 19:
+        return False
+    t = sum(d[-1::-2]) + sum(sum(divmod(2 * x, 10)) for x in d[-2::-2])
+    return t % 10 == 0
+
+
+# ───────────────────────── names in plain text ─────────────────────────
+_FIRST, _LAST = {}, {}                           # name -> is it also an ordinary word?
+
+
+def _load_names():
+    if _FIRST:
+        return
+    _FIRST[""] = True                            # loaded marker, even if the file is missing
+    try:
+        with open(_find("names.txt") or "", encoding="utf-8") as f:
+            for ln in f:
+                kind, _, n = ln.strip().partition(" ")
+                (_FIRST if kind == "F" else _LAST)[n.rstrip("*")] = n.endswith("*")
+    except OSError:
+        sys.stderr.write("[shushkit] names.txt not found: names in plain text will not be masked\n")
+
+
+def _plain(w):
+    return "".join(c for c in unicodedata.normalize("NFD", w.lower()) if c.isalpha())
+
+
+_LT = r"[^\W\d_ㄱ-힣]"                                              # a letter, but not Hangul
+_NW = rf"{_LT}(?:{_LT}|['’](?={_LT}))*(?:-{_LT}+)?"
+_WORD = re.compile(_NW)
+_GAP = re.compile(r"(?: |%20|\+)")                                  # inside one written name
+_INITIAL = re.compile(r"(?: |%20|\+)[A-Z]\.?(?=(?: |%20|\+))")
+_SEP = re.compile(r"""\s{0,40}["'`]?\s{0,40}[,|\t;]\s{0,40}["'`]?\s{0,40}""")           # first and last in separate cells
+_HON = re.compile(r"\b(?:Mr|Mrs|Ms|Miss|Dr|Prof)\.? ((?:[A-Z][\w'’-]+)(?: [A-Z][\w'’-]+)?)")
+_KO_SUR = "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국"
+_KO_NAME = re.compile(rf"(?<![가-힣])([{_KO_SUR}][가-힣]{{1,2}})(?=\s?(?:님|씨|고객님|회원님|환자)(?![가-힣]{{2}}))")
+_KO_NOT = _w("고객 회원 이용 선생 사장 주문 담당 기사 원장 실장 부장 과장 대표 하나 이모 고모")
+_OLD_DATE = re.compile(r"(?<![\w-])(?:19\d\d|200\d|201[0-5])([-/.])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?![\w-])")
+_PARTICLE = _w("de la del van von der da di dos el al bin mc")
+
+
+def _shape(w):
+    """Written like a name: Maria, MARIA, O'Brien, McDonald — not fooBar."""
+    return w[0].isupper() and (w[1:].islower() or w.isupper() or "'" in w or "’" in w or "-" in w or
+                               w.lower().startswith(("mc", "mac", "de", "la", "van")))
+
+
+def _name_spans(text):
+    """(start, end) of people's names. A lone first name is too ambiguous to mask; a first name
+    next to a surname is not."""
+    _load_names()
+    ws = list(_WORD.finditer(text))
+    low = [None] * len(ws)
+    out, i = [], 0
+    for m in _HON.finditer(text):
+        out.append(m.span(1))
+    for m in _KO_NAME.finditer(text):
+        if m.group(1) not in _KO_NOT:
+            out.append(m.span(1))
+    for k, m in enumerate(ws):
+        low[k] = _plain(m.group())
+    while i < len(ws) - 1:
+        a, f = ws[i], low[i]
+        if f not in _FIRST and f not in _LAST:
+            i += 1
+            continue
+        # skip middle names, initials and particles: Maria Elena R. de la Cruz
+        j, pos = i, a.end()
+        hops = 0
+        while j + 1 < len(ws) and hops < 6:
+            im = _INITIAL.match(text, pos)
+            if im and j + 2 < len(ws) and ws[j + 1].end() - ws[j + 1].start() == 1:
+                j, pos = j + 1, im.end()
+                hops += 1
+                continue
+            g = _GAP.match(text, pos)
+            if not g or g.end() != ws[j + 1].start():
+                break
+            nxt, nl = ws[j + 1], low[j + 1]
+            if nl in _PARTICLE and j + 2 < len(ws) or (_shape(nxt.group()) and (nl in _LAST or nl in _FIRST)):
+                j, pos = j + 1, nxt.end()
+                hops += 1
+                continue
+            if j == i and _shape(nxt.group()) and len(nl) > 2 and _FIRST.get(f) is False \
+                    and _unusual(nl) and _shape(a.group()):
+                j, pos = j + 1, nxt.end()           # known first name + a surname we don't know
+            break
+        while j > i and (low[j] in _PARTICLE or len(low[j]) < 2):
+            j -= 1
+        if j > i and f in _FIRST and _pair_ok(a.group(), f, ws[j].group(), low[j]):
+            out.append((a.start(), ws[j].end()))
+            i = j + 1
+            continue
+        # separate cells: Maria | Hernandez   or   Hernandez, Maria
+        g = _SEP.match(text, a.end())
+        if g and g.end() == ws[i + 1].start():
+            b, l = ws[i + 1], low[i + 1]
+            if _shape(a.group()) and _shape(b.group()) and (
+                    (f in _FIRST and l in _LAST) or (f in _LAST and l in _FIRST)) and _cells_ok(g.group(), f, l):
+                out += [a.span(), b.span()]
+                i += 2
+                continue
+        # lower case, both parts unmistakable: maria hernandez
+        g = _GAP.match(text, a.end())
+        if g and g.end() == ws[i + 1].start() and _FIRST.get(f) is False and _LAST.get(low[i + 1]) is False \
+                and a.group().islower() and ws[i + 1].group().islower() and len(f) > 3 and len(low[i + 1]) > 4 \
+                and low[i + 1] not in _FIRST:
+            out.append((a.start(), ws[i + 1].end()))
+            i += 2
+            continue
+        i += 1
+    return out
+
+
+def _cells_ok(sep, f, l):
+    """Two adjacent cells look like first + last (either order). In a real row (quotes, |, tab) one
+    unmistakable half is enough; after a plain comma in prose both must be."""
+    sure = [(_FIRST.get(x) is False) or (_LAST.get(x) is False) for x in (f, l)]
+    return f not in _TECH and l not in _TECH and (all(sure) or (any(sure) and re.search(r"""["'`|\t]""", sep)))
+
+
+_TECH = _w("is was has will can the and for from with not error failed service server client request response "
+           "query api app module controller token session user customer order date time name id key value type "
+           "script test config data file code list map set get post put delete update create new old air street "
+           "university foundation inc llc corp license group team project")
+
+
+def _unusual(w):
+    """A capitalised word that can be taken for a surname after a certain first name."""
+    return w not in _TECH and not w.endswith(("ing", "ed", "ion", "ment", "ity"))
+
+
+def _pair_ok(a, f, b, l):
+    if not (_shape(a) and _shape(b)):
+        return False
+    fa, la = _FIRST.get(f, True), _LAST.get(l)
+    if l in _TECH:
+        return False
+    if a.isupper() and len(a) > 1 and (fa or la is not False):
+        return False                                 # SHOUTING constants need both parts certain
+    return (not fa) or la is False                   # at least one half must not be an ordinary word
+
+
+# ───────────────────────── fields (key = value) ─────────────────────────
+_KEYRE = re.compile(r"""(?:(\\{0,8}["'`])([A-Za-z_$가-힣][\w$.\- ]{0,60})\1|(?<![\w$])([A-Za-z_$가-힣][\w$.\-]{0,60}))"""
+                    r"""\s*(=>|[:=])\s*""")
+_QVAL = re.compile(r"""(\\{1,8}["'])(.*?)(?=\1)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`""")
+_UVAL = re.compile(r"""[^\s"',;&}\])|<>`]+""")
+_MORE_NAME = re.compile(r"""(?: (?![\w$.\-]+\s*[:=])[A-Z가-힣][\w'’.\-]*){1,4}""")
+_MORE_ADDR = re.compile(r"""(?:,? (?![\w$.\-]+\s*[:=])[\w#.'\-]+){1,9}""")
+_LABEL = re.compile(r"([A-Za-z]+(?: [A-Za-z]+)?) $")
+_CODE = re.compile(r"^(?:process\.env|os\.environ|\$|<|%|new |await |async |function|this\.|self\.)|^[\w.]+\(|"
+                   r"^(?:opts|options|config|cfg|env|args|props|params|req|ctx|input|state|\w)\.[A-Za-z_][\w.]*\b(?!@)|^\w+\[")
+_PROSE = re.compile(r"[a-z]{2,}[,.]? [a-z`\[]+(?![\w]*\s*[:=@])")
+_DECL = re.compile(r"\b(?:const|let|var|type|interface) $")
+_NOT_NAME = re.compile(r"(?:Error|Exception|Service|Module|Controller|Client)$|[/\\_]|^[\w-]+\.(?:\w+)$")
+
+
+def _value(text, pos, kind):
+    """(start, end, quoted) of the value starting at pos, or None."""
+    m = _QVAL.match(text, pos)
+    if m:
+        g = next(i for i in (2, 3, 4, 5) if m.group(i) is not None)
+        return (*m.span(g), True)
+    m = _UVAL.match(text, pos)
+    if not m:
+        return None
+    end = m.end()
+    if kind == "secret" and m.group().lower() in ("basic", "bearer", "token", "digest"):
+        m2 = re.compile(r" +([^\s\"',;]{6,})").match(text, end)      # Authorization: Basic dXNlcjpw…
+        if m2:
+            return (*m2.span(1), False)
+    if kind in ("name", "person"):                # customer=Maria Hernandez status=ok
+        more = _MORE_NAME.match(text, end)
+        if more and re.match(r"[^\W\d_]", m.group()):
+            end = more.end()
+    elif kind == "contact" and m.group()[0].isdigit():
+        more = _MORE_ADDR.match(text, end)
+        if more and re.search(r"[A-Za-z]{2}", more.group()):
+            end = more.end()
+    while end > m.start() and text[end - 1] in ".":
+        end -= 1
+    return (m.start(), end, False)
+
+
+def _field_spans(text, state):
+    out, pos, personal = [], 0, None
+    if state is not None and state.pending:       # {"customerName":⏎ "Maria"  or  "phones": [⏎ "…"
+        m = re.match(r"\s*", text)
+        v = _QVAL.match(text, m.end())
+        if v:
+            s, e, _ = _value(text, m.end(), "name")
+            out.append((s, e))
+            pos = v.end()
+        if not (state.pending == "[" and v and "]" not in text[v.end():]) and text.strip():
+            state.pending = ""
+    while True:
+        m = _KEYRE.search(text, pos)
+        if not m:
+            return out
+        key = m.group(2) or m.group(3)
+        if m.group(3):
+            key = key.rsplit(".", 1)[-1] or key    # req.user.email= -> email
+        kind = _sensitive(key)
+        if not kind and m.group(3) and m.group(4) == ":":
+            lab = _LABEL.search(text, max(0, m.start() - 40), m.start())     # "Phone number: …"
+            if lab and key.lower() in ("number", "no", "address", "birth", "name", "code"):
+                kind = _sensitive(lab.group(1).split()[-1] + "_" + key)
+        quoted_key = bool(m.group(2))
+        if not kind and key.lower() in ("first", "last", "given", "family"):
+            v = _value(text, m.end(), "name")
+            if v and v[2] and (_plain(text[v[0]:v[1]]) in _FIRST or _plain(text[v[0]:v[1]]) in _LAST):
+                kind = "name"
+        if not kind and _STRICT_FIELDS and quoted_key and _norm(key) not in _LOG_KEEP and not keep_field(key):
+            v = _value(text, m.end(), "")
+            if v and v[2]:
+                kind = "user"
+        if not kind:
+            pos = m.end()                          # look inside the value: body="{\"email\":…}"
+            continue
+        rest = text[m.end():]
+        if not rest.strip():
+            if state is not None and quoted_key:
+                state.pending = ":"
+            return out
+        if rest[0] == "[":                         # "phones": ["…", "…"]
+            stop = text.find("]", m.end())
+            p, end = m.end() + 1, stop if stop >= 0 else len(text)
+            while p < end:
+                q = _QVAL.search(text, p, end)
+                if not q:
+                    break
+                s, e, _ = _value(text, q.start(), kind)
+                out.append((s, e))
+                p = q.end()
+            if stop < 0 and state is not None:
+                state.pending = "["
+            pos = max(end, m.end() + 1)
+            continue
+        v = _value(text, m.end(), kind)
+        if not v:
+            pos = m.end() if m.end() > pos else pos + 1
+            continue
+        s, e, q = v
+        val = text[s:e]
+        before = text[m.start() - 1] if m.start() else ""
+        if before and before in "`'\"" and m.group(3) and text[m.end():m.end() + 1] == before:
+            pos = m.end() + 1                      # `name:` is being talked about, it has no value here
+            continue
+        if not q and kind != "secret" and m.group(4) == ":" and _PROSE.match(text, s):
+            pos = e                                # "the address: send it with …" is a sentence
+            continue
+        code = not q and (_CODE.search(text[s:s + 60].split(";")[0]) or _DECL.search(text, max(0, m.start() - 12), m.start()))
+        if personal is None and _norm(key) == "name":
+            personal = any(_is_personal((k.group(2) or k.group(3)).rsplit(".", 1)[-1]) for k in _KEYRE.finditer(text))
+        if val and not code and not _skip_value(key, kind, val, q, bool(personal)):
+            out.append((s, e))
+            pos = e
+        else:
+            pos = m.end()
+
+
+_LOG_KEEP = _w("level time msg message path url method status statuscode code stack name version env host "
+               "hostname pid context module service event action duration responsetime latency reqid requestid "
+               "traceid spanid query sql target timestamp logger error err")
+
+
+def _skip_value(key, kind, val, quoted, personal=True):
+    n = _norm(val)
+    if n in _STOP or len(n) < 2 and not (len(n) == 1 and ord(n) > 0x2E80):
+        return True
+    if kind == "user":
+        return False
+    if not quoted and val[0].isupper() and n.startswith(_norm(_words(key)[-1] if _words(key) else key)):
+        return True                                # a type, not data: customer: CustomerDto
+    if key.lower().endswith("s") and n.isdigit() and len(n) < 7:
+        return True                                # a count: customers=12
+    if kind == "secret":
+        return n.isdigit() and len(n) < 4
+    if _norm(key) == "name":                       # name: 'PrismaClientError', "name": "lodash"
+        return bool(_NOT_NAME.search(val)) or not (personal or _looks_person(val))
+    return False
+
+
+def _looks_person(val):
+    _load_names()
+    v = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda x: chr(int(x.group(1), 16)), val)
+    if re.fullmatch(r"[가-힣]{2,4}", v):
+        return True
+    ws = [_plain(w) for w in _WORD.findall(v)]
+    if len(ws) == 1 and len(ws[0]) == len(v):
+        return _FIRST.get(ws[0]) is False or (_LAST.get(ws[0]) is False and v[0].isupper())
+    return 1 < len(ws) <= 4 and any(w in _FIRST or w in _LAST for w in ws) and not any(w in _TECH for w in ws)
+
+
+def _is_personal(key):
+    """A field that says "this record is about a person" — not a bare name, not a secret."""
+    return _norm(key) != "name" and _sensitive(key) not in ("", "secret")
+
+
+# ───────────────────────── tables ─────────────────────────
+_CELL_HEAD = re.compile(r"""^["'`]?[A-Za-z_가-힣][\w $.()가-힣-]{0,40}["'`]?$""")
+_PLAIN_VAL = re.compile(r"^[\s\d.,:$%+\-/TZ]*$|^(?:null|true|false|yes|no|\\n|y|n)$", re.I)
+_CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
+
+
+class State:
+    """What the masker remembers from one line to the next: an open table, a key waiting for its value."""
+    __slots__ = ("pending", "delim", "cols")
+
+    def __init__(self):
+        self.pending, self.delim, self.cols = "", "", None
+
+
+def _cells(text, d):
+    out, p = [], 0
+    if d == ",":
+        while p <= len(text):
+            m = _CSVCELL.match(text, p)
+            out.append((m.start(), m.end()))
+            if m.end() >= len(text) or text[m.end()] != ",":
+                break
+            p = m.end() + 1
+    else:
+        while True:
+            q = text.find(d, p)
+            if q < 0:
+                out.append((p, len(text)))
+                break
+            out.append((p, q))
+            p = q + 1
+    trimmed = []
+    for s, e in out:
+        while s < e and text[s] in " \r\n":
+            s += 1
+        while e > s and text[e - 1] in " \r\n":
+            e -= 1
+        if e - s >= 2 and text[s] == text[e - 1] and text[s] in "\"'":
+            s, e = s + 1, e - 1
+        trimmed.append((s, e))
+    return trimmed
+
+
+def _col_kind(h):
+    h = h.strip("\"'` ")
+    if h.lower() in ("first", "last", "fname", "lname", "surname", "given", "family"):
+        return "name"
+    return _sensitive(h)
+
+
+def _table_spans(text, state):
+    """Mask rows by their column header. Returns (spans, in_table)."""
+    if state.cols is not None:
+        s = text.strip()
+        if s and not s.strip("+-|=: "):            # +----+----+ border
+            return [], True
+        cells = _cells(text, state.delim)
+        if len(cells) == len(state.cols):
+            if state.delim != "," and _is_header(text, cells):
+                return _open(text, cells, state.delim, state)
+            out = []
+            for (a, b), (kind, keep) in zip(cells, state.cols):
+                v = text[a:b]
+                if not v.strip() or _norm(v) in _STOP:
+                    continue
+                if kind or (not keep and not _PLAIN_VAL.match(v)):
+                    out.append((a, b))
+            return out, True
+        state.cols = None
+    for d in ("|", "\t", ","):
+        if text.count(d) >= (1 if d != "," else 2):
+            cells = _cells(text, d)
+            if _is_header(text, cells) and not (d == "," and re.search(r", ", text)):
+                return _open(text, cells, d, state)
+    return [], False
+
+
+def _is_header(text, cells):
+    heads = [text[a:b] for a, b in cells if b > a]
+    return (len(heads) >= 2 and all(_CELL_HEAD.match(h) for h in heads) and len(set(heads)) == len(heads)
+            and all(len(h.split()) <= 3 for h in heads) and any(_col_kind(h) for h in heads))
+
+
+def _open(text, cells, d, state):
+    state.delim = d
+    state.cols = [(_col_kind(text[a:b]), keep_field(text[a:b].strip("\"'` ")) or b <= a) for a, b in cells]
+    return [], True
+
+
+# ───────────────────────── one line ─────────────────────────
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_PCT = re.compile(r"(?:[\w.'+-]|%[0-9A-Fa-f]{2})+")
+_UESC = re.compile(r"(?:[\w .'-]|\\{1,4}u[0-9a-fA-F]{4})+")
+_B64 = re.compile(r"(?<![\w+/=-])[A-Za-z0-9+/_-]{16,}={0,2}(?![\w+/=-])")
+
+
+def _unb64(s):
+    s = s.rstrip("=").replace("-", "+").replace("_", "/")
+    if len(s) > 20000 or len(s) % 4 == 1:
+        return ""
+    try:
+        t = base64.b64decode(s + "=" * (-len(s) % 4)).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return ""
+    return t if all(c.isprintable() or c in "\r\n\t" for c in t) else ""
+
+
+def _plain_spans(text):
+    """Patterns + names; no field or table context."""
+    out = []
+    has_digit = any(c.isdigit() for c in text)
+    for r in _PII if has_digit else _PII[:1]:
+        for m in r.finditer(text):
+            v = m.group()
+            if r in _IPV6 and "::" not in v:
+                continue
+            if r is _INTL and not 8 <= sum(c.isdigit() for c in v) <= 15:
+                continue
+            if r is _PII[0] and _NOBODY.search(v):
+                continue
+            out.append(m.span())
+    if has_digit:
+        out += [m.span() for m in _CARD.finditer(text) if _luhn(m.group())]
+    for r in _SECRETS:
+        out += [m.span() for m in r.finditer(text)]
+    names = _name_spans(text)
+    if names and has_digit:                       # an old date beside a person is a birth date
+        out += [m.span() for m in _OLD_DATE.finditer(text)]
+    return out + names
+
+
+def _encoded_spans(text):
+    out = []
+    if "%" in text:
+        for m in _PCT.finditer(text):
+            d = urllib.parse.unquote_plus(m.group())
+            if "%" in m.group() and _plain_spans(d):
+                out.append(m.span())
+    if "\\u" in text:
+        for m in _UESC.finditer(text):
+            if "\\" not in m.group():
+                continue
+            d = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda x: chr(int(x.group(1), 16)), m.group())
+            if _plain_spans(d):
+                out.append(m.span())
+    for m in _B64.finditer(text):
+        d = _unb64(m.group())
+        if d and (_plain_spans(d) or _field_spans(d, None)):
+            out.append(m.span())
+    return out
+
+
+class Learned:
+    """Values already masked once are masked wherever they show up again, as whole words. Looked up
+    by first word, so a long history doesn't slow each line down."""
+
+    def __init__(self, rev):
+        self.rev, self.n, self.idx = rev, 0, {}
+
+    def _add(self, v):
+        if len(v) < 5 or not (" " in v or "@" in v or sum(c.isdigit() for c in v) >= 7):
+            return                                # "admin" learned from user=admin must not spread
+        if len(v) > 200 or _PLAIN_DATE.match(v):
+            return
+        m = re.match(r"\w+|\W", v)
+        self.idx.setdefault(m.group(), []).append(v)
+
+    def spans(self, text):
+        if len(self.rev) != self.n:
+            for v in list(self.rev)[self.n:]:
+                self._add(v)
+            self.n = len(self.rev)
+        out = []
+        if self.idx:
+            for m in re.finditer(r"\w+|\W", text):
+                for v in self.idx.get(m.group(), ()):
+                    e = m.start() + len(v)
+                    if text.startswith(v, m.start()) and not (
+                            v[-1].isalnum() and e < len(text) and text[e].isalnum()
+                            and text[e].isascii() == v[-1].isascii()):
+                        out.append((m.start(), e))
+        return out
+
+
+_PLAIN_DATE = re.compile(r"^\d{4}-\d\d-\d\d[\d\s:.TZ+-]*$")
+_LEARNED = {}
+
+
+def _ner_spans(text, _cache={}):
+    """Optional: Presidio names for free prose. Imported lazily only with --ner; absent -> [] ."""
+    if "f" not in _cache:
+        try:
+            sys.path.insert(0, _HERE)
+            sys.path.insert(0, os.path.normpath(os.path.join(_HERE, "..", "spike")))
+            import mask_service as MS
+            _cache["f"] = lambda t: [s.text for s in MS.D.prefilter(
+                t, MS.ORG_CONFIG, MS.CFG, entities=["PERSON"], include_org=False)]
+        except Exception:
+            _cache["f"] = lambda t: []
+    return _cache["f"](text)
+
+
+def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None):
+    """Mask one line. Every detector reports character spans in the original text; overlaps merge and
+    each span becomes one token, so masking is always reversible."""
+    if not text.strip():
+        return text
+    scan = _ANSI.sub(lambda m: " " * len(m.group()), text) if "\x1b" in text else text
+    scan = TOKEN_RE.sub(lambda m: "⟦" + " " * (len(m.group()) - 2) + "⟧", scan)   # already masked
+    spans, in_table = _table_spans(scan, state) if state is not None else ([], False)
+    if not (in_table and state.cols is not None and not spans):
+        spans += _field_spans(scan, state)
+    spans += _plain_spans(scan)
+    spans += _encoded_spans(scan)
+    for r in mask_res:                            # user patterns + strict
+        spans += [m.span() for m in r.finditer(scan)]
+    if use_ner:
+        for v in _ner_spans(scan):
+            spans += [m.span() for m in re.finditer(re.escape(v), scan)]
+    lk = _LEARNED.get(id(rev))
+    if lk is None or lk.rev is not rev:
+        _LEARNED.clear()
+        lk = _LEARNED[id(rev)] = Learned(rev)
+    spans += lk.spans(scan)
+    clean = []
+    for s, e in spans:
+        while s < e and scan[s].isspace():
+            s += 1
+        while e > s and scan[e - 1].isspace():
+            e -= 1
+        if e > s and "⟦" not in scan[s:e] and not any(r.search(text[s:e]) for r in keep_res):
+            clean.append((s, e))
+    if not clean:
+        return text
+    clean.sort()
+    out, pos = [], 0
+    cs, ce = clean[0]
+    for s, e in clean[1:] + [(len(text) + 1, len(text) + 1)]:
+        if s < ce:
+            ce = max(ce, e)
+            continue
+        out += [text[pos:cs], _tok(text[cs:ce], mapping, rev)]
+        pos, cs, ce = ce, s, e
+    return "".join(out) + text[pos:]
+
+
+def mask_text(text, mapping, rev, mask_res=(), keep_res=(), use_ner=False):
+    """Mask a block of text (several lines), with table / multi-line context."""
+    st = State()
+    return "\n".join(_mask_line(ln, mapping, rev, mask_res, keep_res, use_ner, st) for ln in text.split("\n"))
+
+
+def mask_json(obj, mapping, rev, mask_res=(), keep_res=(), force=False):
+    """DB-style JSON: DEFAULT-DENY by field name. Strings under a field that isn't known to be safe
+    become one token; kept strings are still scanned; numbers are masked only under a field that is
+    clearly personal (phone: 4155550137)."""
+    rec = lambda o, f=False: mask_json(o, mapping, rev, mask_res, keep_res, f)
+    if isinstance(obj, dict):
+        out = {}
+        cols = _columns(obj)
+        for k, v in obj.items():
+            k2 = mask_text(k, mapping, rev, mask_res, keep_res) if not k.isidentifier() else k
+            if cols and k in ("rows", "data", "values") and isinstance(v, list):
+                out[k2] = [[rec(c, _deny(h, c)) for h, c in zip(cols, r)] + [rec(c) for c in r[len(cols):]]
+                           if isinstance(r, list) else rec(r) for r in v]
+            elif isinstance(v, dict):
+                out[k2] = rec(v)
+            elif isinstance(v, list):
+                out[k2] = [rec(x, not isinstance(x, (dict, list)) and bool(_sensitive(k))) for x in v]
+            else:
+                out[k2] = rec(v, _deny(k, v))
+        return out
+    if isinstance(obj, list):
+        return [rec(v, force) for v in obj]
+    if isinstance(obj, str) and obj.strip():
+        if not force:
+            return mask_text(obj, mapping, rev, mask_res, keep_res)
+        if TOKEN_RE.fullmatch(obj) or any(r.search(obj) for r in keep_res):
+            return obj
+        return _tok(obj, mapping, rev)
+    if force and isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        return _tok(str(obj), mapping, rev)
+    return obj
+
+
+def _deny(key, v):
+    if isinstance(v, str):
+        return not keep_field(key)
+    return bool(_sensitive(str(key))) and not (str(key).lower().endswith("s") and isinstance(v, int) and v < 10**6)
+
+
+def _columns(obj):
+    for k in ("columns", "fields"):
+        c = obj.get(k)
+        if isinstance(c, list) and c:
+            names = [x if isinstance(x, str) else x.get("name") if isinstance(x, dict) else None for x in c]
+            if all(isinstance(n, str) for n in names):
+                return names
+    return None
+
+
+_JTOK = re.compile(r'"((?:[^"\\]|\\.)*)"|[\[\]{},:]|-?Infinity|NaN|-?\d[\d.eE+-]*|true|false|null')
+_JCHAR = re.compile(r"\\u[dD][89abAB]..\\u[dD][c-fC-F]..|\\u....|\\.|.", re.S)
+
+
+def _same_shape(node, obj):
+    """Did our positional parse see exactly what json.loads saw? (Duplicate keys, for one, differ.)"""
+    if isinstance(obj, dict):
+        return node is not None and node[0] == "o" and len(node[1]) == len(obj) and all(
+            k in obj and _same_shape(v, obj[k]) for k, _, v in node[1])
+    if isinstance(obj, list):
+        return node is not None and node[0] == "a" and len(node[1]) == len(obj) and all(map(_same_shape, node[1], obj))
+    if isinstance(obj, str):
+        return node is not None and node[0] == "s" and node[1] == obj
+    return node is None or node[0] == "n"
+
+
+def _json_tree(t):
+    """Parse JSON keeping positions: ("o", [(key, (start, end), node)…]) | ("a", [node…]) |
+    ("s"|"n", value, start, end) | None. `t` is already known to be valid JSON."""
+    toks = _JTOK.finditer(t)
+
+    def scalar(m):
+        g = m.group()
+        if g[0] == '"':
+            return ("s", json.loads(g) if "\\" in g else g[1:-1], m.start(1), m.end(1))
+        return ("n", g, m.start(), m.end()) if g[0] in "-0123456789" else None
+
+    root = []
+    stack, key = [("a", root)], None
+    for m in toks:
+        c = m.group()
+        if c in ",:":
+            continue
+        if c in "]}":
+            stack.pop()
+            key = None
+            continue
+        kind, items = stack[-1][0], stack[-1][1]
+        if kind == "o" and key is None:
+            key = (json.loads(c) if "\\" in c else c[1:-1], m.span(1))
+            continue
+        node = ("o", []) if c == "{" else ("a", []) if c == "[" else scalar(m)
+        items.append((*key, node) if kind == "o" else node)
+        key = None
+        if c in "[{":
+            stack.append(node)
+    return root[0] if root else None
+
+
+def _auto_json(node, edits, t, mapping, rev, mask_res, keep_res):
+    """JSON of unknown origin (a config file, an API reply). An object that describes a person gets the
+    DEFAULT-DENY policy; anything else only loses what is recognisably personal. Appends (start, end,
+    replacement) to `edits`."""
+    todo = [node]
+
+    def scan(v, a, b):
+        new = mask_text(v, mapping, rev, mask_res, keep_res)
+        if new == v:
+            return
+        # replace only the masked parts; every other character keeps the escaping it has in the file
+        at = [a + m.start() for m in _JCHAR.finditer(t[a:b])] + [b] if v != t[a:b] else range(a, b + 1)
+        pos = p = 0
+        for m in TOKEN_RE.finditer(new):
+            pos += m.start() - p
+            p = m.end()
+            if v.startswith(m.group(), pos):          # was a token already
+                pos += len(m.group())
+                continue
+            n = len(mapping[m.group()])
+            edits.append((at[pos], at[pos + n], m.group()))
+            pos += n
+
+    while todo:
+        n = todo.pop()
+        if n is None:
+            continue
+        if n[0] == "a":
+            todo += n[1]
+        elif n[0] == "s":
+            scan(*n[1:])
+        elif n[0] == "o":
+            person = any(_is_personal(k) and v is not None and v[0] in "sn" and _norm(v[1]) and _norm(v[1]) not in _STOP
+                         for k, _, v in n[1])
+            for k, span, v in n[1]:
+                if not k.isidentifier():
+                    scan(k, *span)
+                kind = _sensitive(k)
+                for x in v[1] if v is not None and v[0] == "a" and kind else [v]:
+                    if x is None or x[0] in "ao":
+                        todo.append(x)
+                        continue
+                    val = x[1]
+                    if x[0] == "s":
+                        hit = not keep_field(k) if person else bool(kind)
+                    else:
+                        hit = bool(kind) and not (k.lower().endswith("s") and len(val) < 7)
+                    if hit and val.strip() and "⟦" not in val and not _skip_value(k, kind or "user", val, True, person) \
+                            and not any(r.search(val) for r in keep_res):
+                        edits.append((x[2], x[3], _tok(val, mapping, rev)))
+                    elif x[0] == "s":
+                        scan(val, x[2], x[3])
+
+
+def mask_auto(t, mapping, rev, mask_res=(), keep_res=(), use_ner=False):
+    """Text of unknown origin. Whole-document JSON is judged object by object, and only the strings that
+    need it change: the agent may have to edit this very text. File listings ("12<tab>line") anywhere in
+    the text are masked as the file they show."""
+    s = t.strip()
+    if s and s[0] in "[{" and len(s) < 20_000_000:
+        try:
+            tree = _json_tree(t)
+            ok = _same_shape(tree, json.loads(s))
+        except (ValueError, RecursionError):
+            ok = False
+        if ok:
+            edits = []
+            _auto_json(tree, edits, t, mapping, rev, mask_res, keep_res)
+            out, pos = [], 0
+            for a, b, new in sorted(edits):
+                out += [t[pos:a], new]
+                pos = b
+            return "".join(out) + t[pos:]
+    return _mask_listings(t, mapping, rev, mask_res, keep_res)
+
+
+_LINE_NO = re.compile(r"^(\s*(\d+)(?:\t|→))(.*)$", re.S)
+
+
+def _mask_listings(t, mapping, rev, mask_res, keep_res):
+    lines = t.split("\n")
+    nums = [_LINE_NO.match(ln) for ln in lines] if ("\t" in t or "→" in t) else []
+    if not any(nums):
+        return mask_text(t, mapping, rev, mask_res, keep_res)
+    out, i, plain, table = [], 0, [], False
+
+    def flush():
+        if plain:
+            out.append(mask_text("\n".join(plain), mapping, rev, mask_res, keep_res))
+            plain.clear()
+
+    while i < len(lines):
+        j = i
+        while j < len(lines) and nums[j] and len(nums[j].group(2)) <= 6 and int(nums[j].group(2)) == int(nums[i].group(2)) + j - i:
+            j += 1
+        if (j - i >= 2 or (j > i and nums[i].group(2) == "1")) and not table:
+            flush()
+            body = "\n".join(m.group(3) for m in nums[i:j])
+            masked = mask_auto(body, mapping, rev, mask_res, keep_res) if not any(
+                _LINE_NO.match(m.group(3)) for m in nums[i:j]) else mask_text(body, mapping, rev, mask_res, keep_res)
+            out.append("\n".join(m.group(1) + ln for m, ln in zip(nums[i:j], masked.split("\n"))))
+            i = j
+        else:
+            ln = lines[i]                            # an id column counts up too: 1<tab>Maria
+            if "\t" not in ln:
+                table = False
+            elif not table:
+                table = _is_header(ln, _cells(ln, "\t"))
+            plain.append(ln)
+            i += 1
+    flush()
+    return "\n".join(out)
+
+
+def mask_block(t, mapping, rev, mask_res=(), keep_res=()):
+    """A tool-result text is often JSON (DB rows): mask by field. Otherwise mask as text."""
+    s = t.strip()
+    if s and s[0] in "[{":
+        try:
+            return json.dumps(mask_json(json.loads(t), mapping, rev, mask_res, keep_res), ensure_ascii=False)
+        except (ValueError, TypeError, RecursionError):
+            pass
+    return mask_text(t, mapping, rev, mask_res, keep_res)
+
+
+# ───────────────────────── CLI ─────────────────────────
+def _load_config(args):
+    paths = []
+    if "--config" in args:
+        paths.append(args[args.index("--config") + 1])
+    if os.environ.get("SHUSHKIT_CONFIG"):
+        paths.append(os.environ["SHUSHKIT_CONFIG"])
+    d = os.getcwd()
+    for _ in range(5):
+        paths.append(os.path.join(d, ".shushkit.json"))
+        d = os.path.dirname(d)
+    paths.append(os.path.expanduser("~/.shushkit/config.json"))
+    for p in paths:
+        try:
+            if p and os.path.exists(p):
+                with open(p, encoding="utf-8") as f:
+                    cfg = json.load(f)
+                if isinstance(cfg, dict):
+                    return cfg
+                raise ValueError("not a JSON object")
+        except (OSError, ValueError) as e:
+            sys.stderr.write(f"[shushkit] ignoring {p}: {e}\n")
+    return {}
+
+
+def _as_list(v):
+    return [v] if isinstance(v, str) else list(v or [])
+
+
+def _compile(pats):
+    out = []
+    for p in _as_list(pats):
+        try:
+            out.append(re.compile(p))
+        except re.error as e:
+            sys.stderr.write(f"[shushkit] ignoring bad regex {p!r}: {e}\n")
+    return out
+
+
+def setup(cfg, level):
+    """Apply config to the engine. Returns (mask_res, keep_res)."""
+    global _STRICT_FIELDS
+    set_fields(cfg.get("mask_fields", []), cfg.get("keep_fields", []))
+    _STRICT_FIELDS = level == "strict"
+    return (_compile(cfg.get("mask", [])) + (_STRICT if level == "strict" else []),
+            _compile(cfg.get("keep", [])))
+
+
+def _lines():
+    """readline() (not `for line in stdin`) so the masked log streams in real time."""
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return
+        yield line
+
+
+def _scrub(path, mapping, rev, mask_res, keep_res, use_ner, in_place, mp, reversible):
+    """Retroactively mask an existing file or a directory of files (logs written before Shushkit, or
+    by a non-hook launch). Writes <file>.masked next to each (or overwrites with --in-place); skips
+    binary/undecodable files; same tokens + shared map as the stream, so results are consistent and
+    reversible (shushkit-mask --unmask)."""
+    targets = []
+    if os.path.isdir(path):
+        for root, _dirs, files in os.walk(path):
+            targets += [os.path.join(root, fn) for fn in files if not fn.endswith(".masked")]
+    else:
+        targets = [path]
+    files_done, before_total = 0, len(rev)
+    for fp in targets:
+        try:
+            with open(fp, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if b"\x00" in raw[:8192]:                       # binary -> skip
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        before = len(rev)
+        masked = mask_text(text, mapping, rev, mask_res, keep_res, use_ner)
+        if masked == text:
+            continue                                    # nothing to mask
+        if reversible:
+            _save_map(mp, mapping)                      # before overwriting, so it can always be undone
+        out = fp if in_place else fp + ".masked"
+        try:
+            with open(out, "w", encoding="utf-8", newline="") as f:
+                f.write(masked)
+        except OSError as e:
+            sys.stderr.write(f"[shushkit] cannot write {out}: {e}\n")
+            continue
+        files_done += 1
+        sys.stderr.write(f"[shushkit] scrubbed {fp} -> {out} (+{len(rev) - before} new values)\n")
+    sys.stderr.write(f"[shushkit] scrub done: {files_done} file(s), {len(rev) - before_total} unique "
+                     f"values masked (map: {mp}).\n")
+
+
+_PROMPT = re.compile(rb"[:?>\])] ?$")
+
+
+def _pump(src, out, mask, done, left):
+    """Mask one output stream of a running program, line by line. A prompt waiting for an answer is shown
+    although its line isn't finished. Ends at end of file, or when the program has exited and the stream
+    has gone quiet (a child it left behind still holds it); then `left` gets what is needed to go on."""
+    fd, buf, st = src.fileno(), left.get(src, (b"", State()))[0], left.pop(src, (b"", State()))[1]
+
+    def emit(raw):
+        nl = raw.endswith(b"\n")
+        text = mask((raw[:-1] if nl else raw).decode("utf-8", "surrogateescape"), st)
+        out.write(text.encode("utf-8", "surrogateescape") + (b"\n" if nl else b""))
+        out.flush()
+
+    try:
+        while True:
+            if not select.select([fd], [], [], 0.3)[0]:
+                if done.is_set():
+                    left[src] = (buf, st)
+                    return
+                if buf and len(buf) < 300 and _PROMPT.search(buf) and st.cols is None:
+                    emit(buf)
+                    buf = b""
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            *lines, buf = (buf + chunk).split(b"\n")
+            for ln in lines:
+                emit(ln + b"\n")
+        if buf:
+            emit(buf)
+    except (BrokenPipeError, ValueError):
+        src.close()                                   # our reader left (… | head): the program finds out, as it would directly
+
+
+def _run(cmd, mask, before_exit, lock):
+    """Run a program with its output masked; everything else behaves as if it ran directly: arguments,
+    input, order of stdout and stderr, signals, exit code. (kill -9 can't be passed on.)"""
+    a, b = os.fstat(1), os.fstat(2)
+    merged = (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)     # 2>&1: one pipe keeps the order
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merged else subprocess.PIPE)
+    except OSError as e:
+        sys.stderr.write(f"{cmd[0]}: {e.strerror}\n")
+        return 127 if isinstance(e, FileNotFoundError) else 126
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda n, _f: p.poll() is None and p.send_signal(n))
+    done, left = threading.Event(), {}
+    outs = {p.stdout: sys.stdout.buffer, **({} if merged else {p.stderr: sys.stderr.buffer})}
+
+    def pump(srcs):
+        ts = [threading.Thread(target=_pump, args=(x, outs[x], mask, done, left)) for x in srcs]
+        for t in ts:
+            t.start()
+        return ts
+
+    ts = pump(outs)
+    code = p.wait()
+    done.set()
+    for t in ts:
+        t.join()
+    before_exit()
+    if not left:
+        return 128 - code if code < 0 else code
+    with lock, warnings.catch_warnings():             # the autosave thread isn't holding anything while we fork
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:                                      # something it started is still writing: keep masking that
+        os.setsid()
+        done.clear()
+        for t in pump(list(left)):
+            t.join()
+        before_exit()
+        os._exit(0)
+    return 128 - code if code < 0 else code
+
+
+def _args(argv):
+    a = argparse.ArgumentParser(prog="shushkit-mask", description="Mask personal data in a log stream "
+                                "(stdin to stdout), in a file, or in the output of a program.")
+    a.add_argument("--unmask", action="store_true", help="swap tokens back to real values")
+    a.add_argument("--map", default=os.path.expanduser("~/.shushkit/stream-map.json"), metavar="PATH")
+    a.add_argument("--level", choices=("off", "standard", "strict"))
+    a.add_argument("--config", metavar="PATH")
+    a.add_argument("--ner", action="store_true", help="also use Presidio for names in prose, if installed")
+    a.add_argument("--scrub", metavar="PATH", help="mask an existing file or folder; writes <file>.masked")
+    a.add_argument("--in-place", action="store_true", help="with --scrub: overwrite the files")
+    a.add_argument("--run", nargs=argparse.REMAINDER, metavar="COMMAND", help="run COMMAND with its output masked")
+    o = a.parse_args(argv)
+    if o.in_place and not o.scrub:
+        a.error("--in-place needs --scrub PATH")
+    if o.scrub and not os.path.exists(o.scrub):
+        a.error(f"no such file or folder: {o.scrub}")
+    if o.run is not None and not o.run:
+        a.error("--run needs a command")
+    return o
+
+
+def main():
+    args = _args(sys.argv[1:])
+    for s in (sys.stdin, sys.stdout):              # a stray non-UTF-8 byte must not kill the server's pipe
+        s.reconfigure(encoding="utf-8", errors="surrogateescape", newline="\n")
+    mp = args.map
+    mapping, rev = _load_map(mp)
+
+    if args.unmask:
+        for line in _lines():
+            sys.stdout.write(TOKEN_RE.sub(lambda m: mapping.get(m.group(), m.group()), line))
+            sys.stdout.flush()
+        return
+
+    cfg = _load_config(["--config", args.config] if args.config else [])
+    level = args.level or cfg.get("level", "standard")
+    reversible = cfg.get("reversible", True)
+    use_ner = args.ner
+    mask_res, keep_res = setup(cfg, level)
+
+    if args.scrub:                                         # retroactively mask a file / directory
+        _scrub(args.scrub, mapping, rev, mask_res, keep_res, use_ner, args.in_place, mp, reversible)
+        return
+
+    saved, lock = len(mapping), threading.Lock()
+
+    def save():
+        nonlocal saved
+        with lock:
+            if reversible and len(mapping) != saved:
+                _save_map(mp, mapping)
+                saved = len(mapping)
+
+    def autosave():
+        while True:
+            time.sleep(1)
+            save()
+
+    def mask(line, st):
+        if level == "off":
+            return line
+        with lock:
+            try:
+                return _mask_line(line, mapping, rev, mask_res, keep_res, use_ner, st)
+            except Exception as e:                # fail closed, and keep the server's pipe alive
+                st.__init__()
+                return f"[shushkit: line withheld, could not be masked: {type(e).__name__}]"
+
+    if args.run:
+        _key()                                    # make it now, not in two threads at once
+        threading.Thread(target=autosave, daemon=True).start()
+        code = _run(args.run, mask, save, lock)
+        sys.stdout.flush()
+        os._exit(code)
+
+    threading.Thread(target=autosave, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # save the map when the server is stopped
+    st = State()
+    try:
+        for line in _lines():
+            had_nl = line.endswith("\n")
+            sys.stdout.write(mask(line[:-1] if had_nl else line, st) + ("\n" if had_nl else ""))
+            sys.stdout.flush()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    finally:
+        save()
+
+
+if __name__ == "__main__":
+    main()
