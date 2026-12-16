@@ -28,6 +28,7 @@ It holds no credentials: your own login or API key is forwarded as is. It listen
                                    · 4 + your terms list and git name · 5 + every unknown ID
     shushkit terms                open your list of customers / partners / code names (level 4) in an editor
     shushkit private add|remove PATH   a folder the AI may not read, search or edit at all (any level)
+    shushkit codex [on|off]       Codex (CLI and the ChatGPT app) through the gateway too
     shushkit mcp [protect|unprotect]   the MCP servers of Claude Desktop, Cursor, Windsurf and VS Code:
                                    list them, or route them all through the masking proxy (Slack, DBs, …)
     shushkit statusline           one line for Claude Code's status line (see the README)
@@ -63,6 +64,9 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 HOME = os.path.expanduser("~/.shushkit")
 DEFAULT_PORT = 47615
 UPSTREAM = "https://api.anthropic.com"
+# Codex (OpenAI): signed in with ChatGPT its requests go to ChatGPT's Codex endpoint, with an API key to the API
+CODEX_CHATGPT = "https://chatgpt.com/backend-api/codex"
+CODEX_API = "https://api.openai.com/v1"
 
 
 def _load_engine():
@@ -138,6 +142,7 @@ TOKEN_NOTE = ("Personal data in this conversation is replaced, before it reaches
 # never text to mask: identifiers, protocol fields, and what the API itself signed or encrypted
 _RAW_KEYS = {"type", "id", "tool_use_id", "name", "tool_name", "signature", "cache_control", "media_type", "role",
              "encrypted_content", "encrypted_index", "file_id", "citations", "output_config", "caller"}
+_OA_RAW = {"call_id", "status", "model", "detail", "format", "file_id", "image_url_detail", "annotations", "logprobs"}
 _MODEL_ONLY = {"thinking", "redacted_thinking", "server_tool_use", "web_search_tool_result",
                "web_fetch_tool_result", "code_execution_tool_result", "compaction", "fallback"}
 
@@ -422,6 +427,77 @@ class Masker:
             return [self.block(b, role) for b in c]
         raise TypeError("content")                       # not a shape we know: refuse
 
+    def _oa_item(self, it):
+        """One item of a Responses API `input`."""
+        if not isinstance(it, dict):
+            return self._any(it)
+        t, role = it.get("type"), it.get("role")
+        if t in ("reasoning", "compaction", "compaction_summary") or "encrypted_content" in it:
+            return it                                    # the model's own, signed or encrypted
+        if t in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call") or \
+                (t in (None, "message") and role == "assistant"):
+            key = "arguments" if "arguments" in it else "input" if "input" in it else None
+            if role == "assistant" and "content" in it:
+                content = it["content"]
+                if isinstance(content, list):
+                    return {**it, "content": [c if isinstance(c, dict) and c.get("type") == "output_text" and
+                                              self._from_model("text", c.get("text", "")) else self._oa_part(c)
+                                              for c in content]}
+                return {**it, "content": self._oa_part(content)}
+            if key and isinstance(it.get(key), str) and self._from_model("tool", it[key]):
+                return it
+            return {k: v if k in _RAW_KEYS or k in _OA_RAW else self._any(v) for k, v in it.items()}
+        if (t == "message" or role in ("user", "developer", "system")) and "content" in it:
+            c = it["content"]
+            return {**it, "content": self._oa_part(c) if not isinstance(c, list) else [self._oa_part(x) for x in c]}
+        return {k: v if k in _RAW_KEYS or k in _OA_RAW else self._oa_part(v) if k == "output" else self._any(v)
+                for k, v in it.items()}
+
+    def _oa_part(self, c):
+        if isinstance(c, str):
+            return self.text(c)
+        if isinstance(c, list):
+            return [self._oa_part(x) for x in c]
+        if isinstance(c, dict):
+            if c.get("type") in ("input_image", "input_file", "image_url") and not self.allow_images:
+                self.images += 1
+                return {"type": "input_text", "text": IMAGE_NOTE.format(what="image" if "image" in c["type"] else "file")}
+            return {k: v if k in _RAW_KEYS or k in _OA_RAW else self._any(v) for k, v in c.items()}
+        return c
+
+    def responses(self, body, session=None):
+        """Mask an OpenAI Responses API body (Codex)."""
+        with self.lock:
+            self.refresh_map()
+            caught0 = self.caught
+            try:
+                out = dict(body)
+                if isinstance(body.get("instructions"), str):
+                    out["instructions"] = self.text(body["instructions"]) + "\n\n" + TOKEN_NOTE
+                if "input" in body:
+                    inp = body["input"]
+                    out["input"] = self.text(inp) if isinstance(inp, str) else [self._oa_item(x) for x in inp] \
+                        if isinstance(inp, list) else self._any(inp)
+                if isinstance(body.get("tools"), list):
+                    out["tools"] = self._schema(body["tools"])
+                try:
+                    self.record({"model": body.get("model"), "messages": [
+                        {"role": (x.get("role") or x.get("type") or "?") if isinstance(x, dict) else "user",
+                         "content": [x] if isinstance(x, dict) else x}
+                        for x in (out.get("input") if isinstance(out.get("input"), list) else [out.get("input")])
+                        if not (isinstance(x, dict) and (x.get("type") in ("reasoning",) or x.get("role") == "assistant"
+                                                         or x.get("type") in ("function_call", "custom_tool_call")))]})
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+                if session and isinstance(out.get("input"), list):
+                    self._count(session, {"messages": out["input"]}, self.caught - caught0)
+                return out
+            finally:
+                if len(self.mapping) != self.saved and self.reversible:
+                    MS._save_map(self.map_path, self.mapping)
+                    self.saved = len(self.mapping)
+                self.db.commit()
+
     def request(self, body, session=None):
         """Mask a Messages API request body (returns a new one)."""
         with self.lock:
@@ -587,6 +663,70 @@ class Reply:
             return raw
 
 
+class ReplyOA(Reply):
+    """A Responses API reply (Codex). Passed through byte for byte; finished items teach us what the model
+    wrote, so it is sent back exactly as written next turn."""
+
+    def event(self, raw):
+        try:
+            ev = json.loads(b"".join(ln[5:] for ln in raw.splitlines() if ln.startswith(b"data:")))
+        except (ValueError, AttributeError):
+            return raw
+        if isinstance(ev, dict) and ev.get("type") == "response.output_item.done":
+            self.learn_item(ev.get("item") or {})
+        return raw
+
+    def learn_item(self, it):
+        if not isinstance(it, dict):
+            return
+        if it.get("type") == "message":
+            for c in it.get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "output_text":
+                    self.m.remember_model("text", c.get("text") or "")
+        for k in ("arguments", "input"):
+            if isinstance(it.get(k), str) and it.get("type") != "message":
+                self.m.remember_model("tool", it[k])
+
+    def whole(self, raw):
+        try:
+            for it in json.loads(raw).get("output") or []:
+                self.learn_item(it)
+        except (ValueError, AttributeError):
+            pass
+        return raw
+
+
+def _codex_upstream(headers):
+    """Signed in with ChatGPT (an account id is sent) -> ChatGPT's Codex endpoint, else the OpenAI API."""
+    return _global_config().get("codex_upstream") or (CODEX_CHATGPT if headers.get("chatgpt-account-id") else CODEX_API)
+
+
+def _is_codex(headers, path):
+    return bool(headers.get("originator") or headers.get("chatgpt-account-id")) or path.rstrip("/") == "/v1/responses"
+
+
+def _unpack(raw, enc):
+    """A compressed request body (Codex sends zstd). Unknown -> None (refused, never sent unchecked)."""
+    enc = (enc or "").strip().lower()
+    if not enc or enc == "identity":
+        return raw
+    try:
+        if enc == "zstd":
+            from compression import zstd                # Python 3.14+
+            return zstd.decompress(raw)
+        if enc == "gzip":
+            import gzip
+            return gzip.decompress(raw)
+        if enc == "deflate":
+            import zlib
+            return zlib.decompress(raw)
+        if enc == "br":
+            return None
+    except Exception:
+        return None
+    return None
+
+
 # ───────────────────────── HTTP ─────────────────────────
 _HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding",
         "upgrade", "host", "content-length", "accept-encoding", "proxy-connection", "expect"}
@@ -693,10 +833,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raw = b"".join(parts)
             else:
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            if path.rstrip("/") not in ("/v1/messages", "/v1/messages/count_tokens"):
+            self.unpacked = False
+            codex = _is_codex(self.headers, path)
+            if path.rstrip("/") not in (("/v1/responses", "/v1/responses/compact") if codex else
+                                        ("/v1/messages", "/v1/messages/count_tokens")):
                 return self._refuse(403, f"{path} is not an endpoint the gateway knows how to mask")
             if self.headers.get("Content-Encoding"):
-                return self._refuse(415, "compressed request bodies can't be checked")
+                raw = _unpack(raw, self.headers.get("Content-Encoding"))
+                if raw is None:
+                    return self._refuse(415, "this compressed request body can't be checked")
+                self.unpacked = True
             try:
                 msg = json.loads(raw)
             except ValueError:
@@ -706,7 +852,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (ValueError, OSError, sqlite3.Error) as e:
                 return self._refuse(400, str(e))
             try:
-                body = json.dumps(masker.request(msg, self.headers.get("X-Claude-Code-Session-Id")),
+                body = json.dumps(masker.responses(msg, self.headers.get("session-id")) if codex else
+                                  masker.request(msg, self.headers.get("X-Claude-Code-Session-Id")),
                                   ensure_ascii=False).encode("utf-8", "surrogatepass")
             except Exception as e:                       # fail closed
                 return self._refuse(400, f"request withheld, it could not be masked ({type(e).__name__})")
@@ -723,11 +870,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _forward(self, path, body):
         hdr = {}
         for k, v in self.headers.items():
-            if k.lower() not in _HOP:
+            if k.lower() not in _HOP and not (k.lower() == "content-encoding" and getattr(self, "unpacked", False)):
                 hdr[k] = v
         hdr["Accept-Encoding"] = "identity"
-        url = self.upstream
-        target = url.path.rstrip("/") + self.path
+        codex = _is_codex(self.headers, path)
+        url = urllib.parse.urlparse(os.environ.get("SHUSHKIT_CODEX_UPSTREAM") or _codex_upstream(self.headers)) \
+            if codex else self.upstream
+        target = url.path.rstrip("/") + (self.path[3:] if codex and self.path.startswith("/v1/") else self.path)
         conn = _connect(url, self.tls)
         started = False
         try:
@@ -749,7 +898,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             started = True
             if no_body:
                 return
-            ear = Reply(self.used) if self.used and path.rstrip("/") == "/v1/messages" and r.status == 200 else None
+            ear = (ReplyOA if codex else Reply)(self.used) if self.used and r.status == 200 and \
+                path.rstrip("/") in ("/v1/messages", "/v1/responses") else None
             sse = "event-stream" in (r.getheader("Content-Type") or "")
             whole = []
 
@@ -862,7 +1012,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 17
+GENERATION = 20
 
 
 def ensure():
@@ -1522,6 +1672,84 @@ def mcp(action=None):
               "(Claude Code doesn't need it: the gateway already masks its MCP results.)")
 
 
+# ───────────────────────── Codex ─────────────────────────
+_CODEX_MARK = "# shushkit"
+
+
+def _codex_dir():
+    return os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+
+
+def codex(action=None):
+    """Send Codex (CLI and the ChatGPT app) through the gateway, via openai_base_url in ~/.codex/config.toml,
+    and start the gateway when a Codex session starts."""
+    d = _codex_dir()
+    cfg_path, hooks_path = os.path.join(d, "config.toml"), os.path.join(d, "hooks.json")
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except FileNotFoundError:
+        lines = None
+    url = _url() + "/v1"
+    ours = [i for i, ln in enumerate(lines or []) if ln.rstrip().endswith(_CODEX_MARK)]
+    other = [ln for ln in lines or [] if MS.re.match(r"\s*openai_base_url\s*=", ln) and not ln.rstrip().endswith(_CODEX_MARK)]
+    if action == "on":
+        if lines is None and not os.path.isdir(d):
+            sys.exit("Codex isn't set up on this computer (no ~/.codex).")
+        if other:
+            sys.exit("~/.codex/config.toml already sets openai_base_url to somewhere else; Shushkit won't change it.\n"
+                     "To go through both, put \"codex_upstream\": \"<that address>\" in ~/.shushkit/config.json first.")
+        lines = lines or [""]
+        if not os.path.exists(cfg_path + ".shushkit-bak") and os.path.exists(cfg_path):
+            shutil.copy2(cfg_path, cfg_path + ".shushkit-bak")
+        lines = [ln for i, ln in enumerate(lines) if i not in ours]
+        first_table = next((i for i, ln in enumerate(lines) if ln.lstrip().startswith("[")), len(lines))
+        lines.insert(first_table, f'openai_base_url = "{url}"  {_CODEX_MARK}')     # top level: before any table
+        _write_text(cfg_path, "\n".join(lines))
+        _codex_hook(hooks_path, True)
+        ensure()
+        print("Codex now goes through Shushkit (CLI and the ChatGPT app), from its next session.\n"
+              "Codex shows tokens where personal data was; `shushkit show` shows what it received.")
+    elif action == "off":
+        if ours:
+            _write_text(cfg_path, "\n".join(ln for i, ln in enumerate(lines) if i not in ours))
+        _codex_hook(hooks_path, False)
+        print("Codex talks to OpenAI directly again, from its next session." if ours else "Codex wasn't using Shushkit.")
+    else:
+        print("Codex:", "goes through Shushkit" if ours else "not protected (`shushkit codex on`)" if lines is not None
+              else "not set up on this computer")
+
+
+def _write_text(path, text):
+    tmp = path + ".shushkit-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _codex_hook(path, on):
+    """A SessionStart hook in ~/.codex/hooks.json that starts the gateway if it isn't running."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        d = {}
+    except (OSError, ValueError):
+        return                                         # not ours to repair
+    if not isinstance(d, dict):
+        return
+    hooks = d.setdefault("hooks", {})
+    starts = hooks.setdefault("SessionStart", [])
+    cmd = f'"{sys.executable}" "{os.path.realpath(__file__)}" ensure >/dev/null 2>&1 || true'
+    starts[:] = [e for e in starts if not (isinstance(e, dict) and any("shushkit-gateway.py" in str(h.get("command", ""))
+                                                                     for h in e.get("hooks") or []))]
+    if on:
+        starts.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10, "statusMessage": "Starting Shushkit"}]})
+    if not starts:
+        hooks.pop("SessionStart")
+    _write_text(path, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+
+
 def images(on):
     _edit_config(lambda c: c.__setitem__("allow_images", on))
     print("Images and PDFs now go to the AI as they are (text in them is not masked)." if on else
@@ -1694,6 +1922,10 @@ def main():
         if not rest or rest[0] not in ("on", "off"):
             sys.exit("usage: shushkit images on | off")
         images(rest[0] == "on")
+    elif cmd == "codex":
+        if rest and rest[0] not in ("on", "off"):
+            sys.exit("usage: shushkit codex [on | off]")
+        codex(rest[0] if rest else None)
     elif cmd == "mcp":
         if rest and rest[0] not in ("protect", "unprotect"):
             sys.exit("usage: shushkit mcp [protect | unprotect]")
@@ -1723,6 +1955,7 @@ def main():
         print("this session:", "protected" if os.environ.get("ANTHROPIC_BASE_URL") == _url() else
               "not protected (open a new session)" if is_on() else "not protected (gateway off)")
         lv = MS.tier(_global_config().get("level", "standard"))
+        codex()
         print("level:", f"{lv} ({dict((n, w) for n, w, _ in LEVEL_TABLE).get(lv, 'off')})",
               "| private folders:", len(_global_config().get("private") or []))
         print("gateway:", f"running on {_url()}, {st['requests']} requests, {st['values_masked']} new values masked, "

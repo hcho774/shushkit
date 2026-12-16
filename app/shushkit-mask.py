@@ -490,6 +490,24 @@ def _shape(w):
                                w.lower().startswith(("mc", "mac", "de", "la", "van")))
 
 
+# "our customer Zorbek Quillon": two capitalised words right after a word for a person are a name, even one the
+# dictionary doesn't know, unless they are words a product or a team is called
+_AFTER_PERSON = None
+_NOT_A_NAME = _w("service services support success team teams portal account accounts page pages data info details "
+                 "center centre care experience journey record records profile profiles dashboard satisfaction "
+                 "feedback base segment segments database table model class type status number id list name names "
+                 "management manager managers relations relationship portal app api sdk id ids list group groups "
+                 "object entity entities facing first last new old")
+
+
+def _after_person():
+    global _AFTER_PERSON
+    if _AFTER_PERSON is None:
+        nouns = sorted(w for w in _PERSON if w.isascii() and w.isalpha() and len(w) > 3 and w not in ("user", "username"))
+        _AFTER_PERSON = re.compile(r"\b(?:" + "|".join(nouns) + r")s?:? +((?:[A-Z][a-z'’-]{2,})(?: [A-Z][a-z'’-]{2,}){1,2})\b")
+    return _AFTER_PERSON
+
+
 def _name_spans(text):
     """(start, end) of people's names. A lone first name is too ambiguous to mask; a first name
     next to a surname is not."""
@@ -499,6 +517,10 @@ def _name_spans(text):
     out, i = [], 0
     for m in _HON.finditer(text):
         out.append(m.span(1))
+    for m in _after_person().finditer(text):
+        ws_ = m.group(1).split(" ")
+        if not any(_plain(w) in _NOT_A_NAME or _plain(w) in _TECH or not _unusual(_plain(w)) for w in ws_):
+            out.append(m.span(1))
     if _SCRIPT and not text.isascii():
         for rx, never in _LANG_NAMES:
             for m in rx.finditer(text):

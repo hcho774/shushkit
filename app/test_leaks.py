@@ -48,6 +48,8 @@ AUDIT = [   # 29 common log and data formats
 ]
 # held out: written after the engine, in other industries and layouts
 MORE = [
+    ("unknown name after a person word", "Our customer Zorbek Quillon asked for a refund", ["Zorbek", "Quillon"]),
+    ("unknown name after patient:", "patient: Vexa Thornbury, room 4", ["Vexa", "Thornbury"]),
     ("shop: order log", '{"order":8812,"shipTo":{"recipient":"Liam Novak","street":"9 Elm Rd","zip":"94110"}}',
      ["Liam", "Novak", "9 Elm", "94110"]),
     ("shop: prose", "Refund issued to Priya Patel (priya.p+shop@mail.co.uk)", ["Priya", "Patel", "priya.p"]),
@@ -93,6 +95,7 @@ MORE = [
     ("KR unicode escape", r'{"customerName":"\ud64d\uae38\ub3d9"}', ["ud64d"]),
 ]
 KEEP = [
+    "Ask the customer Success Team for help", "the client Api Gateway returned 200", "every member Profile Page loads",
     "[Nest] 4821  - 12/10/2026, 3:04:05 PM     LOG [RouterExplorer] Mapped {/api/customers, GET} route +1ms",
     "GET /api/orders/8812 200 142ms - 512",
     "PrismaClientKnownRequestError: Invalid `prisma.customer.findMany()` invocation",

@@ -45,6 +45,7 @@ Check it with `/shushkit:test`. Turn it off with `/shushkit:off`.
 | `/shushkit:terms` | opens your list of customers, partners and code names (used at level 4) in your own editor — never through the chat |
 | `/shushkit:private add PATH` | blocks a folder completely, at any level: the AI can't read, search or edit it |
 | `/shushkit:mcp` / `/shushkit:mcp protect` | other AI apps (Claude Desktop, Cursor, Windsurf, VS Code): list their MCP servers, or route them all through the masking proxy — remote ones like Slack too |
+| `/shushkit:codex on` | Codex (the CLI and the ChatGPT app) goes through the same gateway: its requests are masked too |
 | `/shushkit:on` / `/shushkit:off` | turn the gateway on or off (from the next session) |
 
 Under each reply: `🔒 Shushkit · 12 value(s) masked in this conversation`, or a warning when the
