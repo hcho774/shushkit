@@ -60,10 +60,55 @@ try:
 except OSError:
     pass   # never break session start over CLI convenience
 
-# if Claude Code is set to go through the gateway, make sure it's up before the first request
+import json
+import subprocess
+
 try:
-    import subprocess
-    subprocess.run([sys.executable, os.path.join(cli, "shushkit-gateway.py"), "ensure"], stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    event = json.loads(sys.stdin.read() or "{}") if not sys.stdin.isatty() else {}
+except (OSError, ValueError):
+    event = {}
+
+
+def gateway(*args):
+    try:
+        return subprocess.run([sys.executable, os.path.join(cli, "shushkit-gateway.py"), *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=20).stdout.strip()
+    except Exception:
+        return ""
+
+
+# the first time the plugin runs, turn the gateway on for new sessions (once: `shushkit off` is respected)
+note = None
+if gateway("auto-on") == "on":
+    note = ("Shushkit turned its gateway on: from your next Claude Code session, everything sent to the model is "
+            "masked, including files and pasted text. Remote Control and /feedback are unavailable while it is on; "
+            "`shushkit off` undoes it. Check it any time with `shushkit test`.")
+
+# if Claude Code is set to go through the gateway, make sure it's up before the first request
+gateway("ensure")
+
+# remember where Claude Code lists this plugin, so the gateway can turn itself off if it is removed
+try:
+    lists = {os.path.join(os.path.expanduser("~/.claude"), "plugins", "installed_plugins.json")}
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        lists.add(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "plugins", "installed_plugins.json"))
+    pj = os.path.join(home, ".shushkit", "plugin.json")
+    try:
+        with open(pj, encoding="utf-8") as f:
+            lists |= set(json.load(f).get("installed_lists") or [])
+    except (OSError, ValueError, AttributeError):
+        pass
+    lists = sorted(p for p in lists if os.path.exists(p))
+    if lists:
+        with open(pj, "w", encoding="utf-8") as f:
+            json.dump({"installed_lists": lists}, f)
 except Exception:
     pass
+
+# this session was started before the gateway was on: say so now, not after the first leak
+if gateway("session") == "unprotected" or (note and gateway("session") != "protected"):
+    note = (note + " " if note else "") + ("This session started before that, so files the AI reads and text you "
+                                           "paste are not masked in it. Open a new session to be fully protected.")
+
+if note:                                               # to you, not to the model
+    print(json.dumps({"systemMessage": note}))

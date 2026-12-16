@@ -163,7 +163,9 @@ check("nothing personal in the request", not leaks, f"{leaks} {s}")
 check("attribution block untouched", out["system"][0]["text"] == ATTR)
 check("the model is told how to use tokens, last in the system prompt", "Treat a token as the value" in out["system"][-1]["text"]
       and len(out["system"]) == 3)
-check("own git identity kept", "Devon Hart <devon@hart.dev>" in s)
+_gc = dict(x.strip().split(" = ", 1) for x in open(os.path.join(home, ".gitconfig")).read().splitlines()[1:])
+check("own git name kept (gh/git commands need it)", _gc["name"] in s)
+check("own git email masked like any other", _gc["email"] not in s)
 m2 = out["messages"][2]["content"]
 check("protocol fields kept", out["newfield"] == {"a": 1} and out["thinking"] == {"type": "adaptive"}
       and out["tools"][0]["input_schema"] and out["system"][1]["cache_control"] and m2[2]["cache_control"]
@@ -295,7 +297,8 @@ orig = json.load(open(sf))
 json.dump({"allow_images": True}, open(os.path.join(TW, "config.json"), "w"))
 o = cli("on")
 d = json.load(open(sf))
-check("on: setting added, rest kept", d["env"] == {"A": "1", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{PORT}"}
+check("on: setting added, rest kept", d["env"] == {"A": "1", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{PORT}",
+      "DISABLE_FEEDBACK_COMMAND": "1", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1", "DISABLE_ERROR_REPORTING": "1"}
       and d["한"] == "글", o)
 check("on: gateway running", "running" in cli("status").stdout)
 send(body)
@@ -397,6 +400,100 @@ open(fp, "w").write(f"log {TOK} Maria Hernandez\n")
 got, _ = edit("Edit", file_path=fp, old_string=f"log {TOK}", new_string="x")
 check("a file that holds tokens keeps them", got["old_string"] == f"log {TOK}")
 stop(g)
+
+# --- seeing for yourself: the last check, the record, show / check / statusline / footer ---
+MASK = os.path.join(HERE, "shushkit-mask.py")
+hook = lambda text: subprocess.run([sys.executable, MASK], input=text, env=ENV, capture_output=True, text=True, cwd=home).stdout
+hook('customer="Dana Plimbatt" phone=7731900245\nservice="Window Cleaning" customer="Window Cleaning"\n')
+g = start()
+send(msgs(T("Plimbatt asked; account 7731900245 on file. Book a Window Cleaning.")))
+s1 = sent()
+check("the last check catches what a log already masked", "Plimbatt" not in s1 and "7731900245" not in s1, s1)
+check("an old mistake in the map doesn't spread", "Window Cleaning" in s1, s1)
+hook('owner="Velma Quist-Arbor" phone=415-555-0142\n')          # a hook masks something new while we run
+send(msgs(T("Velma Quist-Arbor again; number ending in 0142")))
+s1 = sent()
+check("values masked elsewhere after the gateway started are caught too", "Quist" not in s1 and "0142" not in s1, s1)
+st = json.loads(send({}, path="/shushkit/status", method="GET")[1])
+check("status counts what the last check caught", st.get("caught", 0) >= 2, st)
+caught = open(os.path.join(TW, "caught.jsonl")).read()
+check("the catch log holds tokens only", "⟦" in caught and "Plimbatt" not in caught and "7731" not in caught, caught)
+rec = open(os.path.join(TW, "sent.jsonl")).read()
+check("what was sent is recorded, masked", "⟦" in rec and "Plimbatt" not in rec and "Velma" not in rec, rec[-400:])
+check("the record is private", oct(os.stat(os.path.join(TW, "sent.jsonl")).st_mode & 0o777) == "0o600")
+o = cli("show", "2").stdout
+check("show: the token and, beside it, the real value", "Velma Quist-Arbor" in o and "= Velma Quist-Arbor" in o
+      and "⟦ENTITY-PII-" in o and "[user]" in o, o)
+check("show: the last check is reported", "last check caught" in o, o)
+f = os.path.join(home, "sample.log")
+open(f, "w").write('id=7 customer="Dana Whitlock" email=dana.w@gmail.com\nlogin ok for Mark\nref Hollis Grent\n')
+o = cli("check", f).stdout
+check("check: masked parts shown with their value", "(Dana Whitlock)" in o and "(dana.w@gmail.com)" in o, o)
+check("check: leftovers listed for a second look", "Hollis Grent" in o.split("worth a look")[-1], o)
+check("check: a dry run, nothing added to the map", "Whitlock" not in open(os.path.join(TW, "stream-map.json")).read())
+check("statusline: off", "off" in cli("statusline").stdout)
+DISP = os.path.join(HERE, "hooks", "shushkit-display.py")
+
+
+def disp(ev, on=True):
+    e = {**ENV, **({"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{PORT}"} if on else {})}
+    o = subprocess.run([sys.executable, DISP], input=json.dumps(ev), env=e, capture_output=True, text=True).stdout
+    return json.loads(o)["hookSpecificOutput"]["displayContent"] if o.strip() else None
+
+
+tok = [t for t, v in json.load(open(os.path.join(TW, "stream-map.json"))).items() if v == "Velma Quist-Arbor"][0]
+cli("images", "off")
+send(msgs(T("first Zorbek Quillon, zq@quillon.example"), {"type": "image", "source": PNG}), headers={"X-Claude-Code-Session-Id": "S1"})
+send(msgs(T("other Wexley Darnoff and Pellam Vory and Trisk Allomby")), headers={"X-Claude-Code-Session-Id": "S9"})
+o = disp({"session_id": "S1", "turn_id": "A", "final": True, "delta": f"Call {tok}."})
+check("footer: once per turn, with this conversation's count", o and o.startswith("Call ") and "{" not in o[:6]
+      and "1 value(s) masked in this conversation" in o, o)
+check("footer: withheld images are shown, with how to allow them", o and "1 image(s) withheld" in o and "/shushkit:images on" in o, o)
+check("footer: not twice in a turn", disp({"session_id": "S1", "turn_id": "A", "final": True, "delta": "x"}) is None)
+check("footer: not on a part of a message", disp({"session_id": "S1", "turn_id": "B", "final": False, "delta": "x"}) is None)
+o = disp({"session_id": "S2", "turn_id": "A", "final": True, "delta": "hi"}, on=False)
+check("footer: a session without the gateway is warned", o and "gateway is off" in o, o)
+o = disp({"session_id": "S2", "turn_id": "B", "final": True, "delta": "hi"}, on=False)
+check("footer: and reminded every turn, briefly", o and "gateway off" in o and len(o) < 60, o)
+check("session: not protected without the gateway", cli("session").stdout.strip() == "off")
+check("session: protected through it", subprocess.run([sys.executable, GW, "session"], env={**ENV, "ANTHROPIC_BASE_URL":
+      f"http://127.0.0.1:{PORT}"}, capture_output=True, text=True).stdout.strip() == "protected")
+real = json.load(open(os.path.join(TW, "stream-map.json")))[tok]
+o = cli("show", "3", "--html")
+page = open(os.path.join(TW, "report.html")).read()
+check("show --html: a report, real value beside the token", "zq@quillon.example" in page and "⟦ENTITY-PII-" in page, page[-300:])
+check("show --html: nothing real printed (that goes to the AI)", "zq@" not in o.stdout and real not in o.stdout, o.stdout)
+check("show --html: the report is yours only", oct(os.stat(os.path.join(TW, "report.html")).st_mode & 0o777) == "0o600")
+send(msgs(T("<script>alert(1)</script>")))
+cli("show", "1", "--html")
+check("show --html: markup in data is escaped", "<script>" not in open(os.path.join(TW, "report.html")).read())
+open(f, "w").write('id=7 customer="Olvary Brenwick" ok\n')
+o = cli("check", f, "--html")
+page = open(os.path.join(TW, "report.html")).read()
+check("check --html: the file's values on the right only", "Olvary Brenwick" in page and "Olvary" not in o.stdout, o.stdout)
+check("check --html: a missing file is an error", cli("check", "/nope", "--html").returncode != 0)
+cli("images", "on")
+send(msgs({"type": "image", "source": PNG}))
+check("images on: they go through, at once", "PIXELS" in sent())
+cli("images", "off")
+send(msgs({"type": "image", "source": PNG}))
+check("images off: withheld again", "PIXELS" not in sent())
+stop(g)
+sf = os.path.join(home, ".claude", "settings.json")
+open(sf, "w").write("{broken")
+cli("auto-on")
+check("auto-on: unreadable settings are left alone, and it tries again later",
+      open(sf).read() == "{broken" and not os.path.exists(os.path.join(TW, "auto-on")))
+json.dump({}, open(sf, "w"))
+o = cli("auto-on")
+check("auto-on: the first time, it turns the gateway on", o.stdout.strip() == "on" and
+      json.load(open(sf)).get("env", {}).get("ANTHROPIC_BASE_URL") == f"http://127.0.0.1:{PORT}", (o, open(sf).read()))
+check("auto-on: transcripts can't be sent by hand", json.load(open(sf))["env"].get("DISABLE_FEEDBACK_COMMAND") == "1")
+cli("off")
+check("auto-on: only once; `off` is respected", cli("auto-on").stdout.strip() == "" and
+      "ANTHROPIC_BASE_URL" not in json.dumps(json.load(open(sf))))
+check("off: what on added is gone", "DISABLE_FEEDBACK_COMMAND" not in open(sf).read())
+cli("stop")
 
 print(f"\n{_p} passed, {_f} failed")
 raise SystemExit(1 if _f else 0)

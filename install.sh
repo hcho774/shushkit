@@ -104,9 +104,9 @@ hooks = d.setdefault("hooks", {}).setdefault("PreToolUse", [])
 mine = [e for e in hooks if isinstance(e, dict)
         and any("shushkit-pretooluse" in h.get("command", "") for h in e.get("hooks", []))]
 for e in mine:
-    e["matcher"] = "Bash|Monitor|Read|Grep|Write"      # update older installs
+    e["matcher"] = "Bash|Monitor|Read|Grep|Glob|Write|Edit|MultiEdit|NotebookEdit"      # update older installs
 if not mine:
-    hooks.append({"matcher": "Bash|Monitor|Read|Grep|Write", "hooks": [{"type": "command", "command": cmd}]})
+    hooks.append({"matcher": "Bash|Monitor|Read|Grep|Glob|Write|Edit|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": cmd}]})
 # real names on screen where the AI wrote tokens; and the gateway, if on, started before the first request
 for event, script, args in (("MessageDisplay", "shushkit-display.py", ""),
                             ("SessionStart", "shushkit-gateway.py", " ensure")):

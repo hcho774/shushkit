@@ -25,8 +25,9 @@ cannot be turned back into a phone number by hashing every possible number.
 Options:
   --unmask           swap ⟦tokens⟧ back to real values using the saved map
   --map PATH         map file (default ~/.shushkit/stream-map.json)
-  --level L          off | standard | strict   (overrides config). strict also masks UUIDs, long hex,
-                     and every quoted JSON field in a log that isn't known to be safe
+  --level L          1-5 (overrides config): 1 secrets, 2 + contact details and ID numbers, 3 + people
+                     (default, "standard"), 4 + your terms list (~/.shushkit/terms.txt), 5 + UUIDs, long
+                     hex and every unknown quoted JSON field in a log ("strict"). 0 or "off": nothing
   --config PATH      .shushkit.json (else discovered from cwd up, then ~/.shushkit/config.json)
   --ner              also run the Presidio NER engine for names in free prose (optional, slower)
   --run COMMAND…     run a program with its output masked; keeps its exit code, signals and stderr
@@ -179,6 +180,26 @@ def _load_rules():
 _CORE, _DESC, _BASES, _SUF, _BLK = _load_rules()
 _MASK_FIELDS, _KEEP_FIELDS = set(), set()        # per-user field overrides (normalized), set from config
 _STRICT_FIELDS = False                           # strict: unknown quoted JSON fields in logs are masked
+# How much is masked, 1-5 (0 = off). 1 secrets, 2 + contact details and ID numbers, 3 + people (names,
+# addresses, birth dates, personal records: the default), 4 + your own terms list and git name,
+# 5 + every unknown ID and unknown log field.
+TIER = 3
+LEVELS = {"off": 0, "secrets": 1, "contacts": 2, "standard": 3, "people": 3, "company": 4, "strict": 5}
+_KINDS = {1: {"secret", "user"}, 2: {"secret", "user", "contact", "id"}}
+
+
+def tier(level):
+    """"standard", "strict", 4, "2" -> 0..5."""
+    if isinstance(level, int) and not isinstance(level, bool):
+        return max(0, min(5, level))
+    level = str(level or "standard").strip().lower()
+    if level.isdigit():
+        return max(0, min(5, int(level)))
+    return LEVELS.get(level, 3)
+
+
+def _kind_on(kind):
+    return TIER >= 3 or kind in _KINDS.get(TIER, ())
 
 
 def set_fields(mask_fields=(), keep_fields=()):
@@ -465,7 +486,8 @@ def _cells_ok(sep, f, l):
 _TECH = _w("is was has will can the and for from with not error failed service server client request response "
            "query api app module controller token session user customer order date time name id key value type "
            "script test config data file code list map set get post put delete update create new old air street "
-           "university foundation inc llc corp license group team project")
+           "university foundation inc llc corp license group team project http https json html xml yaml css url uri "
+           "uuid rest cors jwt sql csv pdf todo readme cli sdk ssh tcp dns aws gcp mcp llm")
 
 
 def _unusual(w):
@@ -558,7 +580,7 @@ def _field_spans(text, state):
             v = _value(text, m.end(), "")
             if v and v[2]:
                 kind = "user"
-        if not kind:
+        if not kind or not _kind_on(kind):
             pos = m.end()                          # look inside the value: body="{\"email\":…}"
             continue
         rest = text[m.end():]
@@ -649,10 +671,10 @@ _CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
 
 class State:
     """What the masker remembers from one line to the next: an open table, a key waiting for its value."""
-    __slots__ = ("pending", "delim", "cols")
+    __slots__ = ("pending", "delim", "cols", "md")
 
     def __init__(self):
-        self.pending, self.delim, self.cols = "", "", None
+        self.pending, self.delim, self.cols, self.md = "", "", None, False
 
 
 def _cells(text, d):
@@ -696,6 +718,8 @@ def _table_spans(text, state):
     if state.cols is not None:
         s = text.strip()
         if s and not s.strip("+-|=: "):            # +----+----+ border
+            if "|" in s and "-" in s and "+" not in s:
+                state.md = True                    # |---|---| : a table someone wrote, not a query result
             return [], True
         cells = _cells(text, state.delim)
         if len(cells) == len(state.cols):
@@ -706,7 +730,10 @@ def _table_spans(text, state):
                 v = text[a:b]
                 if not v.strip() or _norm(v) in _STOP:
                     continue
-                if kind or (not keep and not _PLAIN_VAL.match(v)):
+                if state.md:                       # written by a person: only the columns named for such data
+                    if kind and _kind_on(kind):
+                        out.append((a, b))
+                elif kind and _kind_on(kind) or (TIER >= 3 and not kind and not keep and not _PLAIN_VAL.match(v)):
                     out.append((a, b))
             return out, True
         state.cols = None
@@ -725,7 +752,7 @@ def _is_header(text, cells):
 
 
 def _open(text, cells, d, state):
-    state.delim = d
+    state.delim, state.md = d, False
     state.cols = [(_col_kind(text[a:b]), keep_field(text[a:b].strip("\"'` ")) or b <= a) for a, b in cells]
     return [], True
 
@@ -752,7 +779,9 @@ def _plain_spans(text):
     """Patterns + names; no field or table context."""
     out = []
     has_digit = any(c.isdigit() for c in text)
-    for r in _PII if has_digit else _PII[:1]:
+    if TIER < 2:
+        return [m.span() for r in _SECRETS for m in r.finditer(text)]
+    for r in (_PII if TIER >= 3 else _PII[:-1]) if has_digit else _PII[:1]:
         for m in r.finditer(text):
             v = m.group()
             if r in _IPV6 and "::" not in v:
@@ -766,10 +795,17 @@ def _plain_spans(text):
         out += [m.span() for m in _CARD.finditer(text) if _luhn(m.group())]
     for r in _SECRETS:
         out += [m.span() for m in r.finditer(text)]
+    if has_digit:                                 # what a redacted display leaves: ****1111, xxx-xxx-0137
+        out += [m.span(1) for m in _STARRED.finditer(text)]
+    if TIER < 3:
+        return out
     names = _name_spans(text)
     if names and has_digit:                       # an old date beside a person is a birth date
         out += [m.span() for m in _OLD_DATE.finditer(text)]
     return out + names
+
+
+_STARRED = re.compile(r"(?<![\w*•])(?:[*•]{2,}|[xX]{3}|[xX]{4})(?:[ -]?(?:[*•]{2,}|[xX]{2,4}))*[ -]?(\d{4})(?![\d\w])")
 
 
 def _encoded_spans(text):
@@ -798,20 +834,51 @@ class Learned:
     by first word, so a long history doesn't slow each line down."""
 
     def __init__(self, rev):
-        self.rev, self.n, self.idx = rev, 0, {}
+        # values already in `rev` came from earlier runs, maybe of an older version that masked a phrase
+        # by mistake ("Window Cleaning"): they spread only if this version still sees a person in them
+        self.rev, self.n, self.idx, self.tails = rev, 0, {}, set()
+        self.old = 0 if id(rev) in _CURRENT else len(rev)
 
-    def _add(self, v):
-        if len(v) < 5 or not (" " in v or "@" in v or sum(c.isdigit() for c in v) >= 7):
+    def _add(self, v, old=False):
+        digits = "".join(c for c in v if c.isdigit())
+        if len(v) < 5 or not (" " in v or "@" in v or len(digits) >= 7):
             return                                # "admin" learned from user=admin must not spread
         if len(v) > 200 or _PLAIN_DATE.match(v):
             return
+        if old and "@" not in v and len(digits) < 7 and (0, len(v)) not in _name_spans(v):
+            return
+        if len(digits) >= 7:
+            self.tails.add(digits[-4:])           # "ending in 0137" names the same phone or card
+        self._index(v)
+        # Maria Hernandez was masked: "Maria called" is about her too. Only parts that are names and
+        # not ordinary words (Will, Rose, Mark stay readable).
+        parts = v.split(" ")
+        if 2 <= len(parts) <= 4 and all(_WORD.fullmatch(w) and _shape(w) for w in parts):
+            _load_names()
+            person = None
+            for w in parts:
+                low = _plain(w)
+                if len(low) < 3:
+                    continue
+                if low in _FIRST or low in _LAST:
+                    if (_FIRST if low in _FIRST else _LAST)[low] is False:
+                        self._index(w)
+                elif len(low) >= 4 and _unusual(low) and (not w.isupper() or v.isupper()):   # not HTTP, JSON     # Raghunathan: only beside a name we know
+                    if person is None:
+                        person = (0, len(v)) in _name_spans(v)
+                    if person:
+                        self._index(w)
+
+    def _index(self, v):
         m = re.match(r"\w+|\W", v)
-        self.idx.setdefault(m.group(), []).append(v)
+        bucket = self.idx.setdefault(m.group(), [])
+        if v not in bucket:
+            bucket.append(v)
 
     def spans(self, text):
         if len(self.rev) != self.n:
-            for v in list(self.rev)[self.n:]:
-                self._add(v)
+            for i, v in enumerate(list(self.rev)[self.n:], self.n):
+                self._add(v, i < self.old)
             self.n = len(self.rev)
         out = []
         if self.idx:
@@ -822,11 +889,47 @@ class Learned:
                             v[-1].isalnum() and e < len(text) and text[e].isalnum()
                             and text[e].isascii() == v[-1].isascii()):
                         out.append((m.start(), e))
+        if self.tails:
+            out += [m.span(1) for m in _TAIL.finditer(text) if m.group(1) in self.tails]
         return out
+
+
+_TAIL = re.compile(r"(?i)(?:ending(?: in| with)?|ends? (?:in|with)|last (?:4|four)(?: digits)?(?: (?:are|is|of))?|"
+                   r"끝자리(?:는|가)?|뒷자리(?:는|가)?|뒤 ?4 ?자리(?:는|가)?)[\s:#-]*(\d{4})(?!\d)", re.A)
+_CURRENT = set()                                  # ids of `rev`s whose values this very version found
+
+
+def current(rev):
+    """Declare that everything in `rev` was found by this version (the gateway checks that itself)."""
+    _CURRENT.add(id(rev))
+    return rev
 
 
 _PLAIN_DATE = re.compile(r"^\d{4}-\d\d-\d\d[\d\s:.TZ+-]*$")
 _LEARNED = {}
+
+
+def _contact(v):
+    """Below level 3 only contact details and numbers spread, not names."""
+    return "@" in v or sum(c.isdigit() for c in v) >= 7
+
+
+TERMS = os.path.join(os.path.expanduser("~"), ".shushkit", "terms.txt")
+
+
+def _terms(cfg):
+    """Level 4: your own list of what must not leave (customers, partners, code names), one per line in
+    ~/.shushkit/terms.txt or "terms" in the config. Matched as whole words, any case."""
+    words = list(_as_list(cfg.get("terms")))
+    try:
+        with open(TERMS, encoding="utf-8") as f:
+            words += [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+    except OSError:
+        pass
+    words = sorted({w for w in words if len(w) >= 2}, key=len, reverse=True)
+    if not words:
+        return []
+    return [re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in words) + r")(?!\w)", re.I)]
 
 
 def _ner_spans(text, _cache={}):
@@ -864,7 +967,7 @@ def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None
     if lk is None or lk.rev is not rev:
         _LEARNED.clear()
         lk = _LEARNED[id(rev)] = Learned(rev)
-    spans += lk.spans(scan)
+    spans += lk.spans(scan) if TIER >= 3 else [(a, b) for a, b in lk.spans(scan) if _contact(scan[a:b])]
     clean = []
     for s, e in spans:
         while s < e and scan[s].isspace():
@@ -1052,10 +1155,11 @@ def mask_auto(t, mapping, rev, mask_res=(), keep_res=(), use_ner=False):
     s = t.strip()
     if s and s[0] in "[{" and len(s) < 20_000_000:
         try:
+            obj = json.loads(s)                          # valid JSON first: the positional parse assumes it
             tree = _json_tree(t)
-            ok = _same_shape(tree, json.loads(s))
-        except (ValueError, RecursionError):
-            ok = False
+            ok = _same_shape(tree, obj)
+        except (ValueError, RecursionError, IndexError, TypeError):
+            ok = False                                   # not JSON after all: masked as plain text below
         if ok:
             edits = []
             _auto_json(tree, edits, t, mapping, rev, mask_res, keep_res)
@@ -1157,10 +1261,11 @@ def _compile(pats):
 
 def setup(cfg, level):
     """Apply config to the engine. Returns (mask_res, keep_res)."""
-    global _STRICT_FIELDS
+    global _STRICT_FIELDS, TIER
     set_fields(cfg.get("mask_fields", []), cfg.get("keep_fields", []))
-    _STRICT_FIELDS = level == "strict"
-    return (_compile(cfg.get("mask", [])) + (_STRICT if level == "strict" else []),
+    TIER = tier(level)
+    _STRICT_FIELDS = TIER >= 5
+    return (_compile(cfg.get("mask", [])) + (_terms(cfg) if TIER >= 4 else []) + (_STRICT if TIER >= 5 else []),
             _compile(cfg.get("keep", [])))
 
 
@@ -1300,7 +1405,7 @@ def _args(argv):
                                 "(stdin to stdout), in a file, or in the output of a program.")
     a.add_argument("--unmask", action="store_true", help="swap tokens back to real values")
     a.add_argument("--map", default=os.path.expanduser("~/.shushkit/stream-map.json"), metavar="PATH")
-    a.add_argument("--level", choices=("off", "standard", "strict"))
+    a.add_argument("--level", help="1-5, or off | secrets | contacts | standard | company | strict")
     a.add_argument("--config", metavar="PATH")
     a.add_argument("--ner", action="store_true", help="also use Presidio for names in prose, if installed")
     a.add_argument("--scrub", metavar="PATH", help="mask an existing file or folder; writes <file>.masked")
@@ -1354,7 +1459,7 @@ def main():
             save()
 
     def mask(line, st):
-        if level == "off":
+        if tier(level) == 0:
             return line
         with lock:
             try:

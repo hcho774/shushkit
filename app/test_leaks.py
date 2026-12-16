@@ -91,6 +91,13 @@ MORE = [
     ("KR particles", "010-1234-5678로 연락, 메일은maria.h@gmail.com으로, 카드4111111111111111입니다", ["1234", "maria", "4111"]),
     ("KR particle on a Latin name", "Maria Hernandez님이 예약함", ["Maria", "Hernandez"]),
     ("KR particle on a learned value", 'customer="Xqz Vbn"\nXqz Vbn에게 발송', ["Xqz"]),
+    ("a first name alone, after the full name", 'customer="Maria Hernandez"\nMaria called back about the order', ["Maria"]),
+    ("a surname alone, after the full name", "guest: Priya Raghunathan\nRaghunathan asked for a refund", ["Raghunathan"]),
+    ("the last 4 of a known phone", "phone=415-555-0137\ncaller's number ending in 0137", ["0137"]),
+    ("redacted number displays", "card ****4242 approved, backup xxx-xxx-0199, •••• 1881", ["4242", "0199", "1881"]),
+    ("KR last digits of a known phone", "연락처 010-1234-5678\n끝자리 5678 고객 확인", ["5678"]),
+    ("starts like JSON, isn't", "[INFO]] customer=⟦ENTITY-PII-6ecf45ff⟧ email=⟦ENTITY-PII-b6706464⟧", ["⟦ENTITY-PII-cbe5a46e⟧", "gmail"]),
+    ("brackets that close early", "{a}} ⟦ENTITY-PII-6ecf45ff⟧ ⟦ENTITY-PII-cf0d8482⟧\n]", ["⟦ENTITY-PII-cbe5a46e⟧", "0137"]),
     ("bare name + phone", '{"id":1,"name":"Xqz","phone":"4155550137"}', ["Xqz", "4155"]),
     ("bare name, person", '"name": "Maria"', ["Maria"]),
     ("KR unicode escape", r'{"customerName":"\ud64d\uae38\ub3d9"}', ["ud64d"]),
@@ -116,7 +123,7 @@ KEEP = [
     "Claude Code and the Claude Agent SDK", "switch to Claude Opus 5.5", "Names are the address: send with `x`",
     "`user`: who the user is", "use the `name:` slug, then a `[[name]]` link", "Co-Authored-By: Claude <noreply@anthropic.com>", '"name": "lodash",', '{"name":"api","version":"1.2.0"}',
     "Content-Type: application/json; charset=utf-8", "v1.2.3.4 released", "이용 고객 수: 12명, 주문 상태: 완료",
-    "git@github.com:acme/app.git", "Chrome/131.0.0.0 Safari/537.36",
+    "git@github.com:acme/app.git", "fiscal year ending in 2026", "PIN must be 4 digits: ****", "port 5432 ending in 5432", "Chrome/131.0.0.0 Safari/537.36",
 ]
 
 _home = tempfile.mkdtemp(prefix="shushkit-leaks-")
@@ -153,4 +160,25 @@ for text in KEEP:
         print(f"  ✗ over-masked: {text!r} -> {out.strip()!r}")
 print(f"left readable: {len(KEEP) - bad}/{len(KEEP)}")
 _f += bad
+
+# what an earlier run learned (the map on disk) spreads only if this version still sees a person in it
+for f in ("m.json",):
+    if os.path.exists(os.path.join(_home, f)):
+        os.remove(os.path.join(_home, f))
+run('customer="Window Cleaning"\nowner="Maria Hernandez"\n')
+later = run("Book a Window Cleaning today\nMaria Hernandez called; Maria will come at 3\n")
+for name, ok in (("an old mistake doesn't spread", "Window Cleaning" in later),
+                 ("a person learned earlier is still masked", "Maria" not in later)):
+    if not ok:
+        _f += 1
+        print(f"  ✗ {name}: {later!r}")
+out = run('customer="Mark Rose"\nMark the task done, then Rose to review\n')
+if "Mark the task done" not in out:
+    _f += 1
+    print(f"  ✗ a name that is also a word stays readable on its own: {out!r}")
+# an acronym masked as part of a name ("Maria HTTP" in a bad record) must not spread as a surname
+out = run('owner="Maria HTTP"\nthe HTTP request and the JSON body\n')
+if "the HTTP request" not in out:
+    _f += 1
+    print(f"  ✗ an acronym learned from a name stays readable: {out!r}")
 raise SystemExit(1 if _f else 0)

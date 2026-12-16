@@ -1,22 +1,168 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 hcho774
-"""Claude Code MessageDisplay hook: show you real names where the AI wrote tokens.
+"""Claude Code MessageDisplay hook: show you real names where the AI wrote tokens, and one status line per
+turn so you can see that Shushkit is working (or that it isn't).
 
 Changes only what is drawn on your screen. The conversation Claude sees, and the saved transcript, keep
 the tokens. Any problem -> print nothing, and the original text is shown."""
+import http.client
 import json
 import os
 import re
 import sys
+import time
+import urllib.parse
 
-try:
-    delta = json.loads(sys.stdin.buffer.read().decode("utf-8")).get("delta") or ""
-    if "⟦" in delta:
-        with open(os.path.expanduser("~/.shushkit/stream-map.json"), encoding="utf-8") as f:
-            mapping = json.load(f)
-        shown = re.sub(r"⟦[A-Z]+-PII-[0-9a-f]{8}⟧", lambda m: mapping.get(m.group(), m.group()), delta)
+HOME = os.path.expanduser("~/.shushkit")
+STATE = os.path.join(HOME, "sessions.json")
+
+
+def _port():
+    try:
+        with open(os.path.join(HOME, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    return int(os.environ.get("SHUSHKIT_PORT") or (cfg.get("gateway_port") if isinstance(cfg, dict) else 0) or 47615)
+
+
+def _status(port, sid):
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+        c.request("GET", "/shushkit/status?session=" + urllib.parse.quote(sid))
+        d = json.loads(c.getresponse().read())
+        return d if d.get("shushkit") else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+def _restart():
+    """The gateway stopped: start it again, so the next message goes through."""
+    import subprocess
+    gw = os.path.join(os.path.dirname(os.path.realpath(__file__)), "shushkit-gateway.py")
+    if not os.path.exists(gw):
+        gw = os.path.join(HOME, "cli", "shushkit-gateway.py")
+    try:
+        subprocess.Popen([sys.executable, gw, "ensure"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def _blocked(sid):
+    """What the hook refused in this session, by kind (it writes no paths or content)."""
+    out = {}
+    try:
+        with open(os.path.join(HOME, "blocked.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    e = json.loads(ln)
+                except ValueError:
+                    continue
+                if e.get("session") == sid:
+                    out[e.get("kind")] = out.get(e.get("kind"), 0) + 1
+    except OSError:
+        pass
+    return out
+
+
+def _settings_on(url):
+    files = [os.path.expanduser("~/.claude/settings.json")]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        files.append(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "settings.json"))
+    for p in files:
+        try:
+            with open(p, encoding="utf-8") as f:
+                if (json.load(f).get("env") or {}).get("ANTHROPIC_BASE_URL") == url:
+                    return True
+        except (OSError, ValueError, AttributeError):
+            pass
+    return False
+
+
+def _load():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(state):
+    if len(state) > 300:
+        for k in sorted(state, key=lambda k: state[k].get("t", 0))[:len(state) - 300]:
+            del state[k]
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    tmp = STATE + f".{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE)
+
+
+def footer(sid, turn):
+    """One line, once per turn: masking is on and working, or this session isn't protected."""
+    state = _load()
+    me = state.setdefault(sid, {})
+    if me.get("turn") == turn:
+        return ""
+    me["turn"], me["t"] = turn, int(time.time())
+    port = _port()
+    url = f"http://127.0.0.1:{port}"
+    if os.environ.get("ANTHROPIC_BASE_URL") == url:
+        st = _status(port, sid)
+        if not st:
+            _restart()
+            line = ("⚠ Shushkit: the gateway had stopped, so the model couldn't be reached. It is starting again: "
+                    "send your message once more.")
+        else:
+            c = st.get("session") or {}
+            lv = st.get("level")
+            line = (f"🔒 Shushkit{f' level {lv}' if lv is not None else ''} · {c.get('values', 0)} value(s) masked "
+                    "in this conversation")
+            if c.get("images"):
+                line += f" · 🖼 {c['images']} image(s) withheld (`/shushkit:images on` to allow)"
+            if c.get("caught"):
+                line += f" · 🛡 {c['caught']} caught by the last check"
+            b = _blocked(sid)
+            if b.get("private"):
+                line += f" · ⛔ {b['private']} read(s) of a private folder blocked"
+            if b.get("secret"):
+                line += f" · 🔑 {b['secret']} secret file read(s) blocked"
+            line += " · `/shushkit:show`"
+    else:
+        first = not me.get("warned")
+        me["warned"] = True
+        if _settings_on(url):
+            line = ("⚠ Shushkit: this session started before the gateway was on, so files the AI reads and text you "
+                    "paste reach it unmasked. Open a new session to be fully protected." if first else
+                    "⚠ Shushkit: not fully protected in this session. Open a new one.")
+        else:
+            line = ("⚠ Shushkit: the gateway is off, so files the AI reads and text you paste reach it unmasked "
+                    "(logs and .env files are still covered). `/shushkit:on` covers the rest." if first else
+                    "⚠ Shushkit: gateway off. `/shushkit:on`")
+    _save(state)
+    return line
+
+
+if __name__ == "__main__":
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        delta = data.get("delta") or ""
+        shown = delta
+        if "⟦" in delta:
+            with open(os.path.join(HOME, "stream-map.json"), encoding="utf-8") as f:
+                mapping = json.load(f)
+            shown = re.sub(r"⟦[A-Z]+-PII-[0-9a-f]{8}⟧", lambda m: mapping.get(m.group(), m.group()), delta)
+        if data.get("final") and data.get("session_id"):
+            try:
+                note = footer(data["session_id"], data.get("turn_id") or data.get("message_id"))
+            except Exception:
+                note = ""
+            if note:
+                shown = shown.rstrip("\n") + "\n\n" + note
         if shown != delta:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "MessageDisplay", "displayContent": shown}}))
-except Exception:
-    pass
+    except Exception:
+        pass

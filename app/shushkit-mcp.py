@@ -140,7 +140,7 @@ def main():
         except OSError:
             pass
 
-    if level == "off":                           # pure passthrough, no parsing
+    if MS.tier(level) == 0:                           # pure passthrough, no parsing
         threading.Thread(target=_pump_close, args=(sys.stdin.buffer, proc.stdin), daemon=True).start()
         _pump(proc.stdout, sys.stdout.buffer)
         sys.exit(proc.wait())

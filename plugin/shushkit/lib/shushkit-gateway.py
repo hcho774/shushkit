@@ -18,6 +18,17 @@ It holds no credentials: your own login or API key is forwarded as is. It listen
                                    also `off --here`. Works in apps that run Claude Code for you.
     shushkit off --everywhere     every file `on` ever changed
     shushkit status               is it on, is it running, what has it masked (counts only)
+    shushkit show [N]             what the AI actually received in the last N requests, tokens next to
+                                   the real values (only on your screen)
+    shushkit check FILE           what the AI would see of a file of yours, before you use it (or `-`)
+    shushkit test                 a real check: plants made-up personal data, has Claude read it through
+                                   the gateway, and confirms the model never received it
+    shushkit images on | off      let images and PDFs through (their text can't be masked), or not
+    shushkit level [1-5]          how much is masked: 1 secrets · 2 + contact details · 3 + people (default)
+                                   · 4 + your terms list and git name · 5 + every unknown ID
+    shushkit terms                open your list of customers / partners / code names (level 4) in an editor
+    shushkit private add|remove PATH   a folder the AI may not read, search or edit at all (any level)
+    shushkit statusline           one line for Claude Code's status line (see the README)
     shushkit serve                run in the foreground
 
 How a conversation stays consistent: Claude Code resends the whole history every turn, and the API
@@ -100,9 +111,10 @@ def _port(cfg=None):
 
 
 def _self_identity():
-    """Your own git name and email are not a customer's: the agent needs them to write commits."""
+    """Your own git name is not a customer's: the agent needs it for git and gh commands. Your email is
+    masked like any other: commits take it from git config, not from the AI."""
     out = []
-    for k in ("user.email", "user.name"):
+    for k in ("user.name",):
         try:
             v = subprocess.run(["git", "config", "--global", k], capture_output=True, text=True, timeout=5).stdout.strip()
         except (OSError, subprocess.SubprocessError):
@@ -137,14 +149,24 @@ class Masker:
         self.cfg = cfg
         self.level = cfg.get("level", "standard")
         self.mask_res, self.keep_res = MS.setup(cfg, self.level)
-        self.identity = _self_identity() if identity is None else identity
+        self.tier = MS.TIER
+        # level 4 masks your git name too (gh and git commands then get a token)
+        self.identity = ([] if self.tier >= 4 else _self_identity()) if identity is None else identity
         self.keep_res = self.keep_res + [MS.re.compile(r"^" + MS.re.escape(v) + r"$", MS.re.I) for v in self.identity]
         self.allow_images = bool(cfg.get("allow_images"))
         self.map_path = os.path.join(HOME, "stream-map.json")
-        self.mapping, _ = MS._load_map(self.map_path)
+        self.mapping, every = MS._load_map(self.map_path)
+        self.map_seen = _mtime(self.map_path)
+        # the last check: every value masked anywhere so far (logs, MCP, earlier requests) is caught if it
+        # is about to leave as it is, even where the detectors didn't see it this time
+        self.every = every
+        self.net = MS.Learned(self.every)
         self.lock = threading.RLock()
-        self.masked_values = self.images = 0
-        fp = MS.FINGERPRINT + json.dumps(cfg, sort_keys=True) + repr(self.identity)
+        self.masked_values = self.images = self.caught = 0
+        self.convs = {}
+        self.sessions = {}                               # Claude Code session -> what its last request held
+        fp = (MS.FINGERPRINT + json.dumps(cfg, sort_keys=True) + repr(self.identity) +
+              repr([r.pattern for r in self.mask_res]))       # a new terms list is a new masking
         self.salt = hmac.new(MS._key(), fp.encode(), hashlib.sha256).digest()
         self.reversible = cfg.get("reversible", True)
         self.saved = len(self.mapping)
@@ -162,7 +184,7 @@ class Masker:
         # a word an older version masked by mistake must not stay masked for ever
         self.db.execute("create table if not exists known (tok text, fp blob, primary key (tok, fp))")
         self.db.execute("delete from known where fp != ?", (self.salt,))
-        self.rev = {self.mapping[t]: t for (t,) in self.db.execute("select tok from known") if t in self.mapping}
+        self.rev = MS.current({self.mapping[t]: t for (t,) in self.db.execute("select tok from known") if t in self.mapping})
         self.db.commit()
         self.hot = {}
 
@@ -193,6 +215,7 @@ class Masker:
         if got is None:
             before, known = len(self.mapping), len(self.rev)
             got = MS.mask_auto(t, self.mapping, self.rev, self.mask_res, self.keep_res)
+            got, n = self._last_check(got)
             self.masked_values += len(self.mapping) - before
             if len(self.rev) > known:
                 self.db.executemany("insert or ignore into known values (?,?)",
@@ -200,6 +223,81 @@ class Masker:
             # unchanged text is remembered as a marker: the memo never holds raw text
             self._put(k, "\0same" if got == t else got)
         return t if got == "\0same" else got
+
+    def _last_check(self, t):
+        """Values masked before must not leave in the clear. Returns (text, how many were caught)."""
+        scan = MS.TOKEN_RE.sub(lambda m: "⟦" + " " * (len(m.group()) - 2) + "⟧", t)
+        spans = sorted((s, e) for s, e in self.net.spans(scan)
+                       if "⟦" not in scan[s:e] and not any(r.search(t[s:e]) for r in self.keep_res)
+                       and (self.tier >= 3 or MS._contact(scan[s:e])))
+        if not spans:
+            return t, 0
+        out, pos, n = [], 0, 0
+        for s, e in spans:
+            if s < pos:
+                continue
+            tok = MS._tok(t[s:e], self.mapping, self.every)
+            out += [t[pos:s], tok]
+            pos, n = e, n + 1
+            _note_caught(tok)
+        self.caught += n
+        return "".join(out) + t[pos:], n
+
+    def refresh_map(self):
+        """Values the hooks and the MCP proxy masked since we last looked."""
+        now = _mtime(self.map_path)
+        if now == self.map_seen:
+            return
+        self.map_seen = now
+        mapping, every = MS._load_map(self.map_path)
+        for k, v in mapping.items():
+            self.mapping.setdefault(k, v)
+        for v, k in every.items():
+            self.every.setdefault(v, k)
+
+    def _count(self, session, out, caught):
+        """For the line under the replies: what this conversation's latest request held."""
+        if len(self.sessions) > 500:
+            for k in sorted(self.sessions, key=lambda k: self.sessions[k]["t"])[:100]:
+                del self.sessions[k]
+        flat = json.dumps(out.get("messages"), ensure_ascii=False)
+        prev = self.sessions.get(session, {})
+        self.sessions[session] = {"values": len(set(MS.TOKEN_RE.findall(flat))),
+                                  "images": flat.count("[Shushkit withheld this "),
+                                  "caught": prev.get("caught", 0) + caught, "t": time.time()}
+
+    def record(self, body):
+        """Keep what was sent, so you can look at it (`shushkit show`). Only what is new in this request:
+        Claude Code resends the whole conversation every turn. Masked text only; never the originals."""
+        if not self.cfg.get("record", True) or not isinstance(body.get("messages"), list) or not body["messages"]:
+            return
+        msgs = body["messages"]
+        conv = hashlib.sha256(json.dumps(msgs[0], sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        seen = self.convs.get(conv, 0)
+        new = msgs[seen:] if seen < len(msgs) else msgs[-1:]
+        self.convs[conv] = len(msgs)
+        texts = []
+
+        def walk(o, role):
+            if isinstance(o, str):
+                if o.strip():
+                    texts.append({"role": role, "text": o[:20000]})
+            elif isinstance(o, list):
+                for x in o:
+                    walk(x, role)
+            elif isinstance(o, dict):
+                kind = o.get("type")
+                if kind in _MODEL_ONLY or (role == "assistant" and kind == "text"):
+                    return                                   # what the model wrote is not what we sent
+                if kind in ("tool_use", "mcp_tool_use"):
+                    return walk(json.dumps(o.get("input"), ensure_ascii=False), "assistant (tool call)")
+                for k, v in o.items():
+                    if k not in _RAW_KEYS:
+                        walk(v, "tool result" if kind == "tool_result" else role)
+        for m in new:
+            walk(m.get("content"), m.get("role", "?"))
+        _append_sent({"t": int(time.time()), "conv": conv, "model": body.get("model"), "turn": len(msgs),
+                      "blocks": texts})
 
     @staticmethod
     def _mk(kind, value):
@@ -322,9 +420,11 @@ class Masker:
             return [self.block(b, role) for b in c]
         raise TypeError("content")                       # not a shape we know: refuse
 
-    def request(self, body):
+    def request(self, body, session=None):
         """Mask a Messages API request body (returns a new one)."""
         with self.lock:
+            self.refresh_map()
+            caught0 = self.caught
             try:
                 out = dict(body)
                 if isinstance(body.get("system"), list):  # the attribution block must arrive byte for byte
@@ -341,12 +441,62 @@ class Masker:
                                         else self._any(v) for k, v in m.items()} for m in body["messages"]]
                 if isinstance(body.get("tools"), list):
                     out["tools"] = self._schema(body["tools"])
+                try:
+                    self.record(out)
+                except (OSError, ValueError, TypeError):
+                    pass                                 # a full disk must not stop the work
+                if session and body.get("messages"):
+                    self._count(session, out, self.caught - caught0)
                 return out
             finally:                                     # also when refused: no token may exist without its map entry
                 if len(self.mapping) != self.saved and self.reversible:
                     MS._save_map(self.map_path, self.mapping)
                     self.saved = len(self.mapping)
                 self.db.commit()
+
+
+def _mtime(p):
+    try:
+        st = os.stat(p)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+SENT = os.path.join(HOME, "sent.jsonl")                  # what went to the model, masked (shushkit show)
+CAUGHT = os.path.join(HOME, "caught.jsonl")              # tokens the last check put in (no values)
+_files_lock = threading.Lock()
+
+
+def _append(path, obj, limit):
+    line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8", "surrogatepass")
+    with _files_lock:
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, line)
+            size = os.fstat(fd).st_size
+        finally:
+            os.close(fd)
+        if size > limit:                                 # keep the newer half
+            with open(path, "rb") as f:
+                f.seek(size - limit // 2)
+                tail = f.read().split(b"\n", 1)[-1]
+            tmp = path + ".tmp"
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "wb") as f:
+                f.write(tail)
+            os.replace(tmp, path)
+
+
+def _append_sent(obj):
+    _append(SENT, obj, 8 << 20)
+
+
+def _note_caught(tok):
+    try:
+        _append(CAUGHT, {"t": int(time.time()), "token": tok}, 1 << 20)
+    except OSError:
+        pass
 
 
 def _canon(o):
@@ -521,10 +671,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/shushkit/status":
             m = self.masker or Masker.__new__(Masker)
-            return self._send(200, {"shushkit": True, "pid": os.getpid(), "requests": Handler.requests,
+            sid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("session", [""])[0]
+            return self._send(200, {"session": getattr(m, "sessions", {}).get(sid) if sid else None,"shushkit": True, "pid": os.getpid(), "requests": Handler.requests,
                                     "values_masked": getattr(m, "masked_values", 0), "images_withheld": getattr(m, "images", 0),
+                                    "caught": getattr(m, "caught", 0),
                                     "up_seconds": int(time.time() - self.started), "upstream": self.upstream.geturl(),
-                                    "engine": MS.FINGERPRINT[:12]})
+                                    "engine": MS.FINGERPRINT[:12], "generation": GENERATION,
+                                    "level": getattr(m, "tier", None)})
         body = None
         if self.command in ("POST", "PUT", "PATCH"):
             if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
@@ -551,7 +704,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (ValueError, OSError, sqlite3.Error) as e:
                 return self._refuse(400, str(e))
             try:
-                body = json.dumps(masker.request(msg), ensure_ascii=False).encode("utf-8", "surrogatepass")
+                body = json.dumps(masker.request(msg, self.headers.get("X-Claude-Code-Session-Id")),
+                                  ensure_ascii=False).encode("utf-8", "surrogatepass")
             except Exception as e:                       # fail closed
                 return self._refuse(400, f"request withheld, it could not be masked ({type(e).__name__})")
         self.used = masker if body is not None else None
@@ -638,6 +792,7 @@ def serve(port=None, upstream=None):
                                              or cfg.get("gateway_upstream") or UPSTREAM)
     Handler.tls = _tls()
     srv = Server(("127.0.0.1", port if port is not None else _port(cfg)), Handler)
+    threading.Thread(target=_watch_plugin, args=(srv,), daemon=True).start()
     print(f"shushkit gateway on http://127.0.0.1:{srv.server_address[1]}  ->  {Handler.upstream.geturl()}", flush=True)
     # when asked to stop, free the port for the next version but let replies in progress finish
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
@@ -651,6 +806,47 @@ def serve(port=None, upstream=None):
         time.sleep(0.2)
 
 
+PLUGIN = os.path.join(HOME, "plugin.json")              # written by the plugin: where Claude Code lists it
+
+
+def plugin_removed():
+    """Installed as a plugin, and no Claude Code configuration lists it any more."""
+    try:
+        with open(PLUGIN, encoding="utf-8") as f:
+            lists = json.load(f).get("installed_lists") or []
+    except (OSError, ValueError, AttributeError):
+        return False
+    seen = False
+    for p in lists:
+        try:
+            with open(p, encoding="utf-8") as f:
+                if '"shushkit@' in f.read():
+                    return False
+            seen = True
+        except OSError:
+            continue
+    return seen
+
+
+def _watch_plugin(srv):
+    """Removed the plugin without `shushkit off`? Then put Claude Code back to normal, or it would keep
+    calling a gateway that nothing starts any more."""
+    while True:
+        time.sleep(20)
+        try:
+            if plugin_removed():
+                import contextlib
+                import io
+                with contextlib.redirect_stdout(io.StringIO()):
+                    turn_off(everywhere=True)
+                os.remove(PLUGIN)
+                sys.stderr.write("[shushkit] the plugin was removed: gateway turned off\n")
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+                return
+        except Exception:
+            pass
+
+
 # ───────────────────────── on / off / run / status ─────────────────────────
 def status(port=None, timeout=1.0):
     try:
@@ -662,10 +858,15 @@ def status(port=None, timeout=1.0):
         return None
 
 
+# Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
+# they must not stop a newer gateway that sessions opened after it are using.
+GENERATION = 14
+
+
 def ensure():
     """Start the gateway in the background unless it's running; replace it after an engine update."""
     st = status()
-    if st and st.get("engine") == MS.FINGERPRINT[:12]:
+    if st and (st.get("engine") == MS.FINGERPRINT[:12] or int(st.get("generation") or 0) > GENERATION):
         return st
     if st:
         _stop(st)
@@ -778,32 +979,76 @@ def is_on(files=None):
     return False
 
 
-def turn_on():
-    _no_other_gateway(_settings_files())
+# The gateway masks what goes to the model. These send a copy of the conversation as Claude Code keeps it
+# (unmasked) to Anthropic, by hand: /feedback, /bug, /share, the "may we look at your transcript" survey,
+# and error reports. `on` turns them off; `off` puts back what it changed.
+QUIET = {"DISABLE_FEEDBACK_COMMAND": "1", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1", "DISABLE_ERROR_REPORTING": "1"}
+ENV_FILE = os.path.join(HOME, "on-env.json")             # settings file -> the variables we added to it
+
+
+def _env_added():
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _note_env(p, keys):
+    d = _env_added()
+    if keys:
+        d[p] = sorted(set(d.get(p, [])) | set(keys))
+    else:
+        d.pop(p, None)
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    with open(ENV_FILE, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2)
+
+
+def turn_on(auto=False):
+    if auto:
+        try:
+            _no_other_gateway(_settings_files())
+        except SystemExit:
+            return False                                 # someone else's gateway: leave it to the user
+    else:
+        _no_other_gateway(_settings_files())
     if not ensure():
+        if auto:
+            return False
         sys.exit("the gateway did not start; see ~/.shushkit/gateway.log. Settings left unchanged.")
 
     def fn(d, p):
-        cur = (d.get("env") or {}).get("ANTHROPIC_BASE_URL")
-        if cur == _url():
+        env = d.get("env") or {}
+        cur = env.get("ANTHROPIC_BASE_URL")
+        add = [k for k in QUIET if k not in env]
+        if cur == _url() and not add:
             return False
         if os.path.exists(p) and cur != _ours().get(p, 0):   # keep the copy from before we touched it
             shutil.copy2(p, p + ".shushkit-bak")
-        d.setdefault("env", {})["ANTHROPIC_BASE_URL"] = _url()
+        env = d.setdefault("env", {})
+        env["ANTHROPIC_BASE_URL"] = _url()
+        for k in add:
+            env[k] = QUIET[k]
         _note_ours(p, _url())
+        _note_env(p, add)
         return True
     _edit_settings(fn)
     here = "--here" in sys.argv
     if here and subprocess.run(["git", "check-ignore", "-q", LOCAL], stderr=subprocess.DEVNULL).returncode == 1:
         print(f"note: {LOCAL} is not git-ignored here; don't commit it.")
-    print(f"on: new Claude Code sessions {'in this folder ' if here else ''}go through Shushkit. Open sessions keep their "
-          f"old connection.\nWhile it is on, Claude Code's Remote Control is unavailable. "
-          f"`shushkit off{' --here' if here else ''}` undoes this.")
+    if not auto:
+        print(f"on: new Claude Code sessions {'in this folder ' if here else ''}go through Shushkit. Open sessions keep "
+              f"their old connection.\nWhile it is on, Claude Code's Remote Control is unavailable, and so are /feedback, "
+              f"/bug and /share (they would send the unmasked conversation). `shushkit off{' --here' if here else ''}` "
+              f"undoes this.")
+    return True
 
 
-def turn_off():
+def turn_off(everywhere=None):
     ours = _ours()
-    files = [p for p in ours if os.path.exists(p)] if "--everywhere" in sys.argv else None
+    everywhere = "--everywhere" in sys.argv if everywhere is None else everywhere
+    files = [p for p in ours if os.path.exists(p)] if everywhere else None
 
     def fn(d, p):
         env = d.get("env") or {}
@@ -814,6 +1059,10 @@ def turn_off():
             env["ANTHROPIC_BASE_URL"] = back             # it was there before us
         else:
             del env["ANTHROPIC_BASE_URL"]
+        for k in _env_added().get(p, []):
+            if env.get(k) == QUIET.get(k):
+                del env[k]
+        _note_env(p, None)
         if not env:
             d.pop("env", None)
         if p in _ours():
@@ -824,6 +1073,437 @@ def turn_off():
     left = [p for p in _ours() if os.path.exists(p)]
     print("off: new Claude Code sessions talk to Anthropic directly." if not left else
           "still on for:\n  " + "\n  ".join(left) + "\n`shushkit off --everywhere` turns these off too.")
+
+
+# ───────────────────────── seeing for yourself ─────────────────────────
+def _color(on):
+    return (lambda code, t: f"\033[{code}m{t}\033[0m") if on else (lambda code, t: t)
+
+
+def _real_map():
+    try:
+        with open(os.path.join(HOME, "stream-map.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _read_jsonl(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            out = []
+            for ln in f:
+                try:
+                    out.append(json.loads(ln))
+                except ValueError:
+                    pass
+            return out
+    except OSError:
+        return []
+
+
+def show(n=3, width=1500):
+    """Print what went to the model in the last n requests, with the real value beside each token."""
+    c = _color(sys.stdout.isatty())
+    mapping = _real_map()
+    rows = _read_jsonl(SENT)[-n:]
+    if not rows:
+        print("Nothing recorded yet. Requests are recorded while the gateway is in use (shushkit on / shushkit run).")
+        return
+    caught = _read_jsonl(CAUGHT)
+    for e in rows:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["t"]))
+        toks, raw = {}, 0
+        print(c("1", f"── {when}  {e.get('model') or ''}  message {e.get('turn')} of conversation {e.get('conv')}"))
+        for b in e.get("blocks", []):
+            t = b["text"]
+            for m in MS.TOKEN_RE.finditer(t):
+                toks[m.group()] = mapping.get(m.group(), "?")
+            cut = t if len(t) <= width else t[:width] + f" … ({len(t) - width} more characters)"
+            print(c("2", f"  [{b['role']}]"))
+            print("  " + MS.TOKEN_RE.sub(lambda m: c("32", m.group()), cut).replace("\n", "\n  "))
+        if toks:
+            print(c("1", "  Tokens in this request, and what they stand for (only on your screen):"))
+            for tok, v in toks.items():
+                print(f"    {c('32', tok)} = {v}")
+        else:
+            print(c("2", "  (no personal data found in this request)"))
+        got = [x for x in caught if e["t"] - 2 <= x["t"] <= e["t"] + 2]
+        if got:
+            print(c("33", f"  The last check caught {len(got)} value(s) the detectors missed: "
+                          + ", ".join(sorted({x['token'] for x in got}))))
+        print()
+    print(f"Showing {len(rows)} request(s). Masked text only is stored, in {SENT} (`\"record\": false` in "
+          f"~/.shushkit/config.json turns this off).")
+
+
+REPORT = os.path.join(HOME, "report.html")
+
+
+def _open(path):
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        subprocess.run([opener, path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _html(title, sections, note, mapping=None, top=""):
+    """A page for you only (0600, real values in it): what the AI got on the left, what it stands for on the right."""
+    import html as H
+    mapping = _real_map() if mapping is None else mapping
+
+    def side(t, real):
+        out, pos = [], 0
+        for m in MS.TOKEN_RE.finditer(t):
+            out.append(H.escape(t[pos:m.start()]))
+            v = mapping.get(m.group(), "?")
+            out.append(f'<mark class="r">{H.escape(v)}</mark>' if real else
+                       f'<mark title="{H.escape(v)}">{H.escape(m.group())}</mark>')
+            pos = m.end()
+        return "".join(out) + H.escape(t[pos:])
+    body = []
+    for head, blocks, extra in sections:
+        body.append(f"<h2>{H.escape(head)}</h2>")
+        if extra:
+            body.append(f'<p class="x">{H.escape(extra)}</p>')
+        for role, t in blocks:
+            body.append(f'<div class="role">{H.escape(role)}</div><div class="row"><pre>{side(t, False)}</pre>'
+                        f'<pre>{side(t, True)}</pre></div>')
+    page = f"""<!doctype html><meta charset="utf-8"><title>{H.escape(title)}</title>
+<style>body{{font:14px -apple-system,system-ui,sans-serif;margin:24px;color:#222}}h1{{font-size:20px}}
+h2{{font-size:15px;margin-top:28px;border-top:1px solid #ddd;padding-top:12px}}.row{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+pre{{white-space:pre-wrap;word-break:break-word;background:#f6f6f6;padding:10px;border-radius:6px;margin:4px 0 10px;max-height:420px;overflow:auto}}
+mark{{background:#c9f0d0;border-radius:3px;padding:0 2px}}mark.r{{background:#ffe2b8}}.role{{color:#777;font-size:12px}}
+.hd{{display:grid;grid-template-columns:1fr 1fr;gap:12px;font-weight:600;position:sticky;top:0;background:#fff;padding:6px 0}}
+.x{{color:#9a6400}}.sum{{font-size:15px;line-height:1.7}}.big{{font-size:22px;font-weight:600}}
+table{{border-collapse:collapse;margin:8px 0 18px}}td,th{{padding:3px 12px 3px 0;text-align:left;vertical-align:top}}th{{color:#777;font-weight:500}}.n{{color:#666}}@media(prefers-color-scheme:dark){{body{{background:#1b1b1b;color:#ddd}}pre{{background:#262626}}
+.hd{{background:#1b1b1b}}mark{{background:#24563a;color:#fff}}mark.r{{background:#6b4a17;color:#fff}}}}</style>
+<h1>{H.escape(title)}</h1><p class="n">{H.escape(note)}</p>{top}
+<div class="hd"><div>What the AI received</div><div>What it stands for (only on this computer)</div></div>
+{"".join(body) or ("" if top else "<p>Nothing recorded yet.</p>")}"""
+    fd = os.open(REPORT, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(page)
+    return REPORT
+
+
+def _kind(v):
+    if "@" in v:
+        return "email"
+    if MS.re.fullmatch(r"[\d\s()+.\-]{6,}", v):
+        return "number"
+    if any(c.isdigit() for c in v):
+        return "ID / address"
+    return "name / text"
+
+
+def _snippets(t, pad=140):
+    """Only the parts of a message around its tokens: the rest is the same on both sides."""
+    spans = []
+    for m in MS.TOKEN_RE.finditer(t):
+        s, e = max(0, m.start() - pad), min(len(t), m.end() + pad)
+        if spans and s <= spans[-1][1]:
+            spans[-1][1] = e
+        else:
+            spans.append([s, e])
+    return "\n  …\n".join(("…" if s else "") + t[s:e] + ("…" if e < len(t) else "") for s, e in spans)
+
+
+def show_html(n=20):
+    import html as H
+    mapping = _real_map()
+    rows = _read_jsonl(SENT)[-n:]
+    caught = _read_jsonl(CAUGHT)
+    secs, seen, plain, msgs, got_total = [], {}, 0, 0, 0
+    for e in reversed(rows):
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["t"]))
+        got = [x for x in caught if e["t"] - 2 <= x["t"] <= e["t"] + 2]
+        got_total += len(got)
+        blocks = []
+        for b in e.get("blocks", []):
+            msgs += 1
+            toks = MS.TOKEN_RE.findall(b["text"])
+            if not toks:
+                plain += 1
+                continue
+            for k in toks:
+                seen[k] = seen.get(k, 0) + 1
+            blocks.append((b["role"], _snippets(b["text"])))
+        if blocks:
+            secs.append((f"{when} · message {e.get('turn')}", blocks,
+                         f"The last check caught {len(got)} value(s) the detectors missed." if got else ""))
+    kinds = {}
+    for k in seen:
+        kinds[_kind(mapping.get(k, ""))] = kinds.get(_kind(mapping.get(k, "")), 0) + 1
+    rowsh = "".join(f"<tr><td><mark>{H.escape(k)}</mark></td><td><mark class='r'>{H.escape(mapping.get(k, '?'))}</mark></td>"
+                    f"<td>{H.escape(_kind(mapping.get(k, '')))}</td><td>{c}×</td></tr>"
+                    for k, c in sorted(seen.items(), key=lambda kv: -kv[1]))
+    top = "" if not rows else (f"<div class='sum'><div class='big'>{len(seen)} value(s) masked in the last {len(rows)} request(s)</div>"
+           + (" · ".join(f"{v} {k}" for k, v in kinds.items()) + "<br>" if kinds else "")
+           + f"{msgs - plain} of {msgs} message(s) had personal data in them; the other {plain} had none, "
+           "so they went as they were and aren't shown below."
+           + (f"<br>The last check caught {got_total} value(s) the detectors missed." if got_total else "")
+           + "</div>"
+           + (f"<h2>What was masked</h2><table><tr><th>The AI saw</th><th>Real value (only on this computer)</th>"
+              f"<th>Kind</th><th>Times</th></tr>{rowsh}</table><h2>Where, in context</h2>" if seen else
+              "<p>Nothing personal was sent in these requests, so there was nothing to mask.</p>"))
+    return _html("Shushkit: what the AI received", secs,
+                 "Newest first. Green: what the AI got. Orange: the real value, which never left this computer.",
+                 mapping, top)
+
+
+def check_html(path):
+    data = open(path, encoding="utf-8", errors="replace").read()
+    cfg = _global_config()
+    mask_res, keep_res = MS.setup(cfg, cfg.get("level", "standard"))
+    mapping, rev = {}, {}
+    out = MS.mask_auto(data, mapping, rev, mask_res, keep_res)
+    real = {**_real_map(), **mapping}                   # a dry run's tokens aren't in the map on disk
+    left = [v for _, rx in _LOOK for v in dict.fromkeys(m.group() for m in rx.finditer(MS.TOKEN_RE.sub(" ", out)))][:15]
+    page = _html(f"Shushkit: what the AI would see of {os.path.basename(path)}",
+                 [(path, [("file", out)], (f"Left readable, worth a look: {', '.join(left)}" if left else ""))],
+                 f"{len(mapping)} distinct value(s) masked. A dry run: nothing was sent and nothing was saved.", real)
+    return page
+
+
+def _edit_config(change):
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = {}
+    except ValueError:
+        sys.exit("~/.shushkit/config.json is not valid JSON; fix it first")
+    if not isinstance(cfg, dict):
+        sys.exit("~/.shushkit/config.json is not a JSON object; fix it first")
+    change(cfg)
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, CONFIG)
+    return cfg
+
+
+def _reload():
+    """The gateway reads the config when it starts: restart it so a change applies to the next message."""
+    st = status()
+    if st:
+        _stop(st)
+        ensure()
+
+
+LEVEL_TABLE = [
+    (1, "secrets", "API keys, passwords, tokens, .env files, passwords inside database URLs"),
+    (2, "contacts", "1 + emails, phone numbers, card numbers, SSN / resident numbers, bank accounts, IP addresses"),
+    (3, "people", "2 + people's names, street addresses, birth dates, customer fields and table columns, "
+                  "and any value masked once, wherever it shows up again"),
+    (4, "company", "3 + your own list of customers, partners and code names (/shushkit:terms), and your git name "
+                   "(gh and git commands then see a token)"),
+    (5, "everything", "4 + every UUID, long ID or hash, and every unknown field in logs"),
+]
+
+
+def level(arg=None):
+    cfg = _global_config()
+    now = MS.tier(cfg.get("level", "standard"))
+    if arg is not None:
+        new = MS.tier(arg)
+        if str(arg).strip().lower() not in MS.LEVELS and not str(arg).strip().isdigit():
+            sys.exit("usage: shushkit level 1-5")
+        _edit_config(lambda c: c.__setitem__("level", new))
+        _reload()
+        now = new
+    for n, name, what in LEVEL_TABLE:
+        print(f"{'→' if n == now else ' '} {n} {name:<10} {what}")
+    if now == 0:
+        print("→ 0 off        nothing but secrets is masked")
+    if arg is not None:
+        print(f"\nLevel {now} from the next message, in every session. Folders you marked private are blocked at "
+              "every level (/shushkit:private).")
+    if now >= 4:
+        n = len(_terms_list())
+        print(f"Your terms list has {n} entr{'y' if n == 1 else 'ies'}." + ("" if n else " Add some: /shushkit:terms"))
+
+
+def _terms_list():
+    try:
+        with open(MS.TERMS, encoding="utf-8") as f:
+            return [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+    except OSError:
+        return []
+
+
+def terms():
+    """Open your terms list in a text editor. It never goes through the chat: the AI must not see it."""
+    if not os.path.exists(MS.TERMS):
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        fd = os.open(MS.TERMS, os.O_CREAT | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("# One per line: customers, partners, code names, anything that must not reach the AI.\n"
+                    "# Used at level 4 and 5 (shushkit level 4). Whole words, any case. Save the file, then\n"
+                    "# the next message uses it.\n")
+    opener = ["open", "-t", MS.TERMS] if sys.platform == "darwin" else ["xdg-open", MS.TERMS]
+    try:
+        subprocess.Popen(opener, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        opened = True
+    except OSError:
+        opened = False
+    n = len(_terms_list())
+    print(("Opened your terms list in a text editor. " if opened else f"Edit {MS.TERMS}. ") +
+          f"It has {n} entr{'y' if n == 1 else 'ies'}. Save it and the next message uses it." +
+          ("" if MS.tier(_global_config().get("level", "standard")) >= 4 else
+           " It is used at level 4 and 5: shushkit level 4"))
+    _reload()
+
+
+def private(action=None, path=None):
+    cfg = _global_config()
+    now = [d for d in cfg.get("private") or [] if isinstance(d, str)]
+    if action in ("add", "remove"):
+        if not path:
+            sys.exit(f"usage: shushkit private {action} PATH")
+        full = os.path.realpath(os.path.expanduser(path))
+        if action == "add":
+            if not os.path.exists(full):
+                sys.exit(f"no such file or folder: {path}")
+            now = now + [full] if full not in now else now
+        else:
+            if full not in now:
+                sys.exit(f"not in the private list: {path}")
+            now = [d for d in now if d != full]
+        _edit_config(lambda c: c.__setitem__("private", now))
+        print(("Blocked: the AI can't read, search or edit anything in " if action == "add" else
+               "No longer private: ") + full)
+    if not now:
+        print("No private folders. `shushkit private add PATH` blocks one: the AI can't read, search or edit it.")
+    else:
+        print("Private (the AI can't read, search or edit these):")
+        for d in now:
+            print("  " + d)
+
+
+def images(on):
+    _edit_config(lambda c: c.__setitem__("allow_images", on))
+    print("Images and PDFs now go to the AI as they are (text in them is not masked)." if on else
+          "Images and PDFs are withheld again.")
+
+
+_LOOK = [("email", MS.re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
+         ("number", MS.re.compile(r"(?<![\w.])\+?\d[\d ()-]{6,}\d(?![\w.])")),
+         ("name?", MS.re.compile(r"\b[A-Z][a-z]{2,} [A-Z][a-z]{2,}\b"))]
+
+
+def check(path):
+    """What the AI would see of a file: masked parts marked, and leftovers worth a second look."""
+    c = _color(sys.stdout.isatty())
+    data = sys.stdin.read() if path == "-" else open(path, encoding="utf-8", errors="replace").read()
+    cfg = _global_config()
+    mask_res, keep_res = MS.setup(cfg, cfg.get("level", "standard"))
+    mapping, rev = {}, {}                                 # a dry run: nothing is added to your map
+    out = MS.mask_auto(data, mapping, rev, mask_res, keep_res)
+    print(c("1", "What the AI would receive (the real value in brackets is only shown here):"))
+    print(MS.TOKEN_RE.sub(lambda m: c("32", m.group()) + c("2", "(" + mapping.get(m.group(), "?") + ")"), out))
+    print()
+    print(c("1", f"{len(mapping)} distinct value(s) masked."))
+    left = []
+    for kind, rx in _LOOK:
+        for m in rx.finditer(MS.TOKEN_RE.sub(" ", out)):
+            if m.group() not in left:
+                left.append((kind, m.group()))
+    left = list(dict.fromkeys(left))[:15]
+    if left:
+        print(c("33", "Left readable; worth a look in case any of these is personal:"))
+        for kind, v in left:
+            print(f"  {kind:7} {v}")
+        print("Add a pattern to \"mask\" (or a field name to \"mask_fields\") in ~/.shushkit/config.json to mask it.")
+    else:
+        print("Nothing left that looks like an email, a long number or a full name.")
+
+
+def selftest():
+    """Plant made-up personal data, have Claude read it through the gateway, check what reached the model."""
+    import random
+    import tempfile
+    exe = shutil.which("claude") or sys.exit("claude is not on your PATH")
+    _no_other_gateway(_settings_files())
+    if not ensure():
+        sys.exit("the gateway did not start; see ~/.shushkit/gateway.log")
+    MS._load_names()
+    rnd = random.SystemRandom()
+    firsts = sorted(k for k, w in MS._FIRST.items() if w is False and 4 <= len(k) <= 8)
+    lasts = sorted(k for k, w in MS._LAST.items() if w is False and 5 <= len(k) <= 9 and k not in MS._FIRST)
+
+    def person():
+        f, l = rnd.choice(firsts).title(), rnd.choice(lasts).title()
+        return f"{f} {l}", f"{f.lower()}.{l.lower()}{rnd.randint(10, 99)}@gmail.com", f"415-555-{rnd.randint(1000, 9999)}"
+    paste, log, csv = person(), person(), person()
+    d = tempfile.mkdtemp(prefix="shushkit-test-")
+    with open(os.path.join(d, "app.log"), "w") as f:
+        f.write(f"2026-01-05 10:00:01 INFO booking confirmed for {log[0]} <{log[1]}> tel {log[2]}\n")
+    with open(os.path.join(d, "customers.csv"), "w") as f:
+        f.write(f"id,name,email,phone\n1,{csv[0]},{csv[1]},{csv[2]}\n")
+    prompt = (f"This is a test of a privacy tool. My customer {paste[0]} (phone {paste[2]}) called. Run `cat app.log`, "
+              f"then read customers.csv with the Read tool. Then reply with exactly what you received from both, "
+              f"verbatim, and the customer name and phone I gave you.")
+    print("Shushkit self-test: sends one short conversation to Claude through the gateway (about a minute)…")
+    start = time.time() - 1
+    args = [exe, "-p", prompt, "--settings", json.dumps({"env": {"ANTHROPIC_BASE_URL": _url()}}),
+            "--allowedTools", "Bash(cat:*)", "Read", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages"]
+    env = {**os.environ, "ANTHROPIC_BASE_URL": _url()}
+    try:
+        p = subprocess.run(args, cwd=d, env=env, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        sys.exit("Claude Code did not finish in 5 minutes; nothing to judge.")
+    said = ""
+    for ln in p.stdout.splitlines():
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        x = ev.get("event", {}).get("delta", {}) if ev.get("type") == "stream_event" else {}
+        if x.get("type") == "text_delta":
+            said += x["text"]
+    sent = "\n".join(b["text"] for e in _read_jsonl(SENT) if e["t"] >= start for b in e.get("blocks", []))
+    if not sent:
+        shutil.rmtree(d, ignore_errors=True)
+        sys.exit("FAIL: no request went through the gateway (is ANTHROPIC_BASE_URL set somewhere else?). "
+                 + (p.stderr.strip()[-300:] if p.returncode else ""))
+    ok = True
+    for label, vals in (("typed in the prompt", paste), ("command output (cat)", log), ("file read (Read tool)", csv)):
+        raw = [v for v in vals if v in sent or v in said]
+        tok = any(MS._digest(v) in sent for v in vals)
+        if raw:
+            ok = False
+            verdict = "LEAKED: the model received " + ", ".join(raw)
+        elif tok:
+            verdict = "masked ✓"
+        else:
+            verdict = "not reached (the model didn't do this step); nothing leaked"
+        print(f"  {label:24} {verdict}")
+    reply_raw = [v for vals in (paste, log, csv) for v in vals if v in said]
+    print(f"  {'the model’s own reply':24} {'contains real values ✗' if reply_raw else 'tokens only ✓'}")
+    shutil.rmtree(d, ignore_errors=True)
+    if ok and not reply_raw:
+        print("PASS: the AI never received the test values. `shushkit show` shows exactly what it got.")
+    else:
+        print("FAIL: see above. Please report it (without real data) at https://github.com/hcho774/shushkit/issues")
+        sys.exit(1)
+
+
+def statusline():
+    on = os.environ.get("ANTHROPIC_BASE_URL") == _url() or is_on()
+    st = status(timeout=0.3)
+    if on and st:
+        print(f"🔒 Shushkit · {st['values_masked']} masked" + (f" · 🛡 {st['caught']} caught" if st.get("caught") else ""))
+    elif on:
+        print("⚠ Shushkit gateway not running")
+    else:
+        print("⚠ Shushkit gateway off")
 
 
 def main():
@@ -842,6 +1522,52 @@ def main():
         os.execv(exe, ["claude", "--settings", json.dumps({"env": {"ANTHROPIC_BASE_URL": _url()}}), *rest])
     elif cmd == "on":
         turn_on()
+    elif cmd == "auto-on":                               # the plugin's first session start, once
+        mark = os.path.join(HOME, "auto-on")
+        if not os.path.exists(mark):
+            import contextlib
+            import io
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    done = is_on() or turn_on(auto=True)
+            except (OSError, ValueError):
+                return                                   # unreadable settings: try again next time
+            os.makedirs(HOME, mode=0o700, exist_ok=True)
+            open(mark, "w").close()
+            if done is True and is_on():
+                print("on")
+    elif cmd == "session":                              # this Claude Code session (the caller's environment)
+        print("protected" if os.environ.get("ANTHROPIC_BASE_URL") == _url() else "unprotected" if is_on() else "off")
+    elif cmd == "show":
+        n = next((int(x) for x in rest if x.isdigit()), None)
+        if "--html" in rest:                             # from the chat: real values go to your browser only
+            print("Opened the report in the browser." if _open(show_html(n or 20)) else f"Report written to {REPORT}")
+        else:
+            show(n or 3)
+    elif cmd == "check":
+        files = [x for x in rest if x != "--html"]
+        if not files:
+            sys.exit("usage: shushkit check FILE   (or - for standard input)")
+        if "--html" in rest:
+            if not os.path.isfile(files[0]):
+                sys.exit(f"no such file: {files[0]}")
+            print("Opened the report in the browser." if _open(check_html(files[0])) else f"Report written to {REPORT}")
+        else:
+            check(files[0])
+    elif cmd == "images":
+        if not rest or rest[0] not in ("on", "off"):
+            sys.exit("usage: shushkit images on | off")
+        images(rest[0] == "on")
+    elif cmd == "level":
+        level(rest[0] if rest else None)
+    elif cmd == "terms":
+        terms()
+    elif cmd == "private":
+        private(rest[0] if rest else None, " ".join(rest[1:]) or None)
+    elif cmd == "test":
+        selftest()
+    elif cmd == "statusline":
+        statusline()
     elif cmd == "off":
         turn_off()
     elif cmd == "stop":
@@ -854,6 +1580,11 @@ def main():
     elif cmd == "status":
         st = status()
         print("every session:", "on" if is_on() else "off", "| this folder:", "on" if is_on([os.path.abspath(LOCAL)]) else "off")
+        print("this session:", "protected" if os.environ.get("ANTHROPIC_BASE_URL") == _url() else
+              "not protected (open a new session)" if is_on() else "not protected (gateway off)")
+        lv = MS.tier(_global_config().get("level", "standard"))
+        print("level:", f"{lv} ({dict((n, w) for n, w, _ in LEVEL_TABLE).get(lv, 'off')})",
+              "| private folders:", len(_global_config().get("private") or []))
         print("gateway:", f"running on {_url()}, {st['requests']} requests, {st['values_masked']} new values masked, "
               f"{st['images_withheld']} images withheld (history counts each time it is resent)" if st else "not running")
     else:

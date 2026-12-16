@@ -197,6 +197,8 @@ check("normal Write allowed", at("Write", file_path=os.path.join(D, "data.csv"),
 
 # --- more ordinary ways to a secret, from the pre-release review ---
 for cmd in ("find . -name '.env*' | xargs cat", "ls app/.env* | xargs cat", "git -C . show HEAD:.env", "cd ~/.shushkit && cat stream-map.json",
+            "cd ~/.shushkit && python3 - <<'EOF'\nimport json\nm=json.load(open('stream-map.json'))\nEOF",
+            "cd ~/.shushkit && python3 <<EOF\nprint(open(\"key\").read())\nEOF",
             "grep -r Maria ~/.shushkit", "cp -r ~/.shushkit /tmp/x", "cat ~/.shushkit/stream-map.json*"):
     check(f"denied: {cmd!r}", is_deny(at("Bash", command=cmd)))
 for g_ in (".env*", ".env.*", "{.env,.env.local}", "**/.env"):

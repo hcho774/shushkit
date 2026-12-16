@@ -14,6 +14,48 @@ log:      customer="Maria Hernandez" phone=415-555-0137 (142ms) 200 OK
 AI sees:  customer="⟦ENTITY-PII-7d1e02b4⟧" phone=⟦ENTITY-PII-51c9a0fe⟧ (142ms) 200 OK
 ```
 
+## Quick start
+
+```
+/plugin marketplace add hcho774/shushkit
+/plugin install shushkit
+```
+Open a new session, then **one more**: the first turns protection on for the sessions after it.
+Check it with `/shushkit:test`. Turn it off with `/shushkit:off`.
+
+| In Claude Code | What it does |
+|---|---|
+| `/shushkit:test` | made-up personal data goes to Claude; PASS if it never arrives |
+| `/shushkit:show` | what the AI received, beside the real values (opens in your browser) |
+| `/shushkit:check <file>` | what the AI would see of a file, before you use it |
+| `/shushkit:status` | is it on, is this session protected |
+| `/shushkit:images on` / `off` | let screenshots and PDFs through (their text isn't masked), or not |
+| `/shushkit:on` / `/shushkit:off` | turn the gateway on or off (from the next session) |
+| `/shushkit:level [1-5]` | how much is masked (below) |
+| `/shushkit:terms` | your list of customers, partners and code names, opened in your own editor |
+| `/shushkit:private add <folder>` | the AI can't read, search or edit that folder at all |
+
+Under each reply: `🔒 Shushkit level 3 · 12 value(s) masked in this conversation · ⛔ 2 read(s) of a
+private folder blocked`, or a warning when the session isn't protected.
+
+## Mask, block, tell
+
+**Mask** values, at the level you choose (`/shushkit:level`):
+
+| Level | Masks |
+|---|---|
+| 1 | secrets: API keys, passwords, tokens, `.env` files |
+| 2 | 1 + emails, phone numbers, card and ID numbers, bank accounts, IP addresses |
+| **3** (default) | 2 + people's names, street addresses, birth dates, customer fields and columns |
+| 4 | 3 + your own terms list (`/shushkit:terms`) and your git name |
+| 5 | 4 + every UUID, long ID or hash, and every unknown field in logs |
+
+Your terms list stays in `~/.shushkit/terms.txt` and is opened in your editor, never typed into the chat.
+
+**Block** what can't be masked: a strategy document is secret in what it says, not in a few names. `/shushkit:private add <folder>` keeps the AI out of a folder entirely, at any level.
+
+**Tell**: the line under each reply shows the level, what was masked and what was blocked. `/shushkit:show` shows exactly what the AI received.
+
 ## What it covers
 
 | Path | How |
@@ -32,18 +74,33 @@ The same value gets the same token on every path, so a name in a log line and in
 /plugin marketplace add hcho774/shushkit
 /plugin install shushkit
 ```
-Open a new session. The hooks are active; the gateway is off until you turn it on:
+Open a new session. The hooks are active, and that first session turns the gateway on for every
+session after it (you'll see a note). Then check it:
 
 ```
-shushkit run            # try one terminal session through the gateway
-shushkit on             # every new Claude Code session
-shushkit on --here      # only this project folder; also covers apps that run Claude Code for you
-shushkit off            # undo
-shushkit status
+shushkit test           # made-up personal data in a prompt, a file and a command → PASS or FAIL
+shushkit off            # turn the gateway off (it stays off)
+shushkit on --here      # or: only this project folder; also covers apps that run Claude Code for you
 ```
 
 It works with your existing login, subscription or API key. While it is on, Claude Code's
-[Remote Control](https://code.claude.com/docs/en/remote-control) is unavailable.
+[Remote Control](https://code.claude.com/docs/en/remote-control) is unavailable, and so are `/feedback`,
+`/bug`, `/share` and error reports, which would send Claude Code's own unmasked copy of the conversation.
+If you remove the plugin, the gateway turns itself off within a minute.
+
+## See for yourself
+
+```
+shushkit show [N]       # exactly what the AI received in the last N requests, each token beside its real value
+shushkit check FILE     # what the AI would see of one of your files, and what's left readable
+shushkit status         # how many values masked, how many caught by the last check
+```
+
+A line under the replies shows it is working (`🔒 Shushkit · 12 value(s) masked in this
+conversation`), or warns you when a session runs without the gateway. Before anything leaves, a last check
+masks every value already masked anywhere (a log, an MCP result, an earlier request) even where the
+detectors missed it this time, including a first name on its own after the full name was seen and the
+last four digits of a known phone or card.
 
 **Without the plugin system:**
 ```
@@ -100,9 +157,10 @@ on `127.0.0.1` only, and refuses a request it can't mask instead of sending it.
 
 ## What it does not do
 
-- **It is not a guarantee.** It misses a first name on its own ("Maria called"), names its dictionary
-  doesn't know outside a labelled field, and fragments such as the last four digits of a phone number.
-- **It doesn't hide your source code.** The agent has to read code to edit it.
+- **It is not a guarantee.** It misses a first name on its own ("Maria called") until the full name has
+  been seen, and names its dictionary doesn't know outside a labelled field.
+- **It doesn't hide the code the agent works on.** It has to read code to edit it. Keep what it must not
+  see in a private folder.
 - **It doesn't cover tools that route requests through their own servers**, such as Cursor, beyond the logs
   and MCP servers you wrap yourself.
 - **It is not a sandbox.** A program that builds a secret file's path at run time can still open it.
@@ -110,7 +168,7 @@ on `127.0.0.1` only, and refuses a request it can't mask instead of sending it.
 ## Develop
 
 ```bash
-for t in leaks maskstream mcp hook gateway; do python3 app/test_$t.py; done
+for t in leaks maskstream mcp hook gateway levels; do python3 app/test_$t.py; done
 bash plugin/sync.sh      # re-sync the plugin's copies after editing app/ or core/
 ```
 

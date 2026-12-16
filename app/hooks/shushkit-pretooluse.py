@@ -115,6 +115,50 @@ def _compile(pats):
     return out
 
 
+def _private_dirs(cwd, cfg):
+    """Folders and files you marked private (`shushkit private add PATH`): nothing in them reaches the AI.
+    From ~/.shushkit/config.json and the project's .shushkit.json, both."""
+    out = []
+    for src, base in ((cfg, cwd), (_global_cfg(), os.path.expanduser("~"))):
+        for d in src.get("private") or [] if isinstance(src, dict) else []:
+            if isinstance(d, str) and d.strip():
+                d = os.path.expanduser(d.strip())
+                out.append(os.path.realpath(os.path.join(base, d)))
+    return out
+
+
+def _global_cfg():
+    try:
+        with open(os.path.expanduser("~/.shushkit/config.json")) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+_HIT = {}                                        # what the last refusal was about: secret / private / own
+
+
+def _in_private(path, dirs):
+    if not dirs or not path:
+        return False
+    p = os.path.realpath(path)
+    return any(p == d or p.startswith(d.rstrip("/") + "/") for d in dirs)
+
+
+def _note(kind):
+    """For the line under replies: what was blocked in this session. No paths, no content."""
+    try:
+        home = os.path.expanduser("~/.shushkit")
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(home, "blocked.jsonl"), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps({"t": int(__import__("time").time()), "session": _HIT.get("session", ""),
+                                "kind": kind}) + "\n")
+    except OSError:
+        pass
+
+
 def _is_secret(path, extra_block, allow):
     if not path:
         return False
@@ -153,7 +197,7 @@ _PATHISH = re.compile(r"[~\w./*?\[\]{},-]*[./][\w./*?\[\]{},-]+|[\w-]+")
 def _expand(word, cwd):
     """The paths a shell word may stand for: ~ and $HOME, {a,b}, globs, and cwd-relative names."""
     w = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", os.path.expanduser("~"), word)
-    if not re.search(r"[./*?\[{]", w) and not os.path.isfile(os.path.join(cwd, w)):
+    if not re.search(r"[./*?\[{]", w) and not os.path.exists(os.path.join(cwd, w)):
         return []                                # `kubectl get secrets`: a word, not a file
     m = re.search(r"\{([^{}]*,[^{}]*)\}", w)
     if m:
@@ -180,12 +224,18 @@ def _secret_in_command(cmd, cwd, sec, depth=0):
         return m.group(3) + "\n"
 
     flat = _HEREDOC.sub(heredoc, cmd)
+    # the body runs wherever an earlier `cd` left it, so relative names count from every folder it went to
+    dirs, here = [cwd], cwd
+    for to in re.findall(r"(?:^|[;&|(]\s*)(?:cd|pushd)\s+([^\s;&|)]+)", re.sub(r"'[^']*'", "''", flat), re.M):
+        here = os.path.normpath(os.path.join(here, re.sub(r"^(?:~|\$HOME)(?=/|$)", os.path.expanduser("~"), to.strip("\"'"))))
+        dirs.append(here)
     for head, body in bodies:                    # `python3 <<EOF` runs its body; `cat <<EOF` just writes it
         first = [w for w in re.split(r"[|;&]\s*", head)[-1].split() if w not in _WRAPPERS]
         if first and _CODE_RUNNERS.match(os.path.basename(first[0])):
-            hit = _secret_in_code(body, cwd, sec)
-            if hit:
-                return hit
+            for d in dirs:
+                hit = _secret_in_code(body, d, sec)
+                if hit:
+                    return hit
     flat = _QUOTED_OR_COMMENT.sub(lambda m: "" if m.group()[0] == "#" else m.group(), flat)
     single = re.sub(r"'[^']*'", "''", flat)      # substitutions don't run inside single quotes
     for m in _SUBST.finditer(single):
@@ -339,13 +389,19 @@ def _deny(reason):
 _WHY = ("Shushkit blocked reading {what} — it's a secret file whose contents (DB passwords, API keys) "
         "must not reach the AI. Ask the human for the specific value, or use the names only. "
         "To allow, add it to allow_files in ~/.shushkit/config.json.")
+_WHY_PRIVATE = ("Shushkit blocked {what}: the user marked this folder private, so nothing in it may reach the AI. "
+                "Don't look for another way in; ask the user to describe what you need, or to paste the part that is "
+                "safe to share.")
 _WHY_OWN = ("Shushkit blocked this: it would turn masked tokens back into real personal data. Only the human "
             "can do that, in their own terminal. Work with the tokens as they are — the same token always "
             "means the same value.")
 
 
 def _refuse(what):
-    _deny(_WHY_OWN if what == "--unmask" or _OWN.search(what) else _WHY.format(what=what))
+    own = what == "--unmask" or _OWN.search(what)
+    kind = "own" if own else "private" if _HIT.get("private") else "secret"
+    _note(kind)
+    _deny(_WHY_OWN if own else _WHY_PRIVATE.format(what=what) if kind == "private" else _WHY.format(what=what))
 
 
 def main():
@@ -359,7 +415,20 @@ def main():
     cfg = _load_cfg(cwd)
     extra_block = _compile(cfg.get("block_files"))
     allow = _compile(cfg.get("allow_files"))
-    sec = lambda p: _is_secret(p, extra_block, allow)
+    private = _private_dirs(cwd, cfg)
+    _HIT["session"] = data.get("session_id") or ""
+
+    def sec(p):
+        if _in_private(os.path.join(cwd, p) if p and not p.startswith("/") else p, private):
+            _HIT["private"] = True
+            return True
+        return _is_secret(p, extra_block, allow)
+
+    if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit", "Glob") and private:
+        p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path") or ""
+        if p and sec(p) and _HIT.get("private"):
+            _refuse(p)
+            return
 
     if tool in ("Read", "Grep"):                 # deny secrets, following symlinks and cwd
         p = ti.get("file_path") or ti.get("path") or ""

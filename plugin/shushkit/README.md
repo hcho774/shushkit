@@ -25,6 +25,30 @@ blocked from reading it or running `--unmask` — only you can:
 tail -f /tmp/your.log | shushkit-mask --unmask
 ```
 
+## Quick start
+
+```
+/plugin marketplace add hcho774/shushkit
+/plugin install shushkit
+```
+Open a new session, then **one more**: the first turns protection on for the sessions after it.
+Check it with `/shushkit:test`. Turn it off with `/shushkit:off`.
+
+| In Claude Code | What it does |
+|---|---|
+| `/shushkit:test` | made-up personal data goes to Claude; PASS if it never arrives |
+| `/shushkit:show` | what the AI received, beside the real values (opens in your browser) |
+| `/shushkit:check <file>` | what the AI would see of a file, before you use it |
+| `/shushkit:status` | is it on, is this session protected |
+| `/shushkit:images on` / `off` | let screenshots and PDFs through (their text isn't masked), or not |
+| `/shushkit:level [1-5]` | how much is masked: 1 secrets · 2 + contact details · 3 + people (default) · 4 + your terms list and git name · 5 + every unknown ID |
+| `/shushkit:terms` | opens your list of customers, partners and code names (used at level 4) in your own editor — never through the chat |
+| `/shushkit:private add PATH` | blocks a folder completely, at any level: the AI can't read, search or edit it |
+| `/shushkit:on` / `/shushkit:off` | turn the gateway on or off (from the next session) |
+
+Under each reply: `🔒 Shushkit · 12 value(s) masked in this conversation`, or a warning when the
+session isn't protected.
+
 ## Install
 
 ```
@@ -32,9 +56,38 @@ tail -f /tmp/your.log | shushkit-mask --unmask
 /plugin install shushkit
 ```
 
-That's it — no shell script, no PATH setup, no `settings.json` editing, no dependencies. The hook
-is wired automatically and the masker is a single Python stdlib file (instant startup, nothing to
-compile or download).
+That's it — no shell script, no PATH setup, no dependencies. The hooks are wired automatically, and
+the first session turns the gateway (below) on for every session after it. You'll see a note when it
+does; `shushkit off` turns it off for good. Then check it for yourself:
+
+```
+shushkit test           # plants made-up personal data, has Claude read it, confirms the model never got it
+```
+
+If you remove the plugin, the gateway turns itself off within a minute (or run `shushkit off`).
+
+## See for yourself
+
+You shouldn't have to take this on trust.
+
+```
+shushkit test           # a real round trip: made-up data in a prompt, a file and a command → PASS or FAIL
+shushkit show [N]       # exactly what the AI received in the last N requests, each token beside its real value
+shushkit check FILE     # what the AI would see of one of your files, plus anything left readable worth a look
+shushkit status         # on? running? how many values masked, how many caught by the last check?
+```
+
+- **A line under the replies.** Once per turn: `🔒 Shushkit · 12 value(s) masked in this
+  conversation`. If a session runs without the gateway you get a warning instead, on every turn. In a terminal you can
+  also put `shushkit statusline` in Claude Code's `statusLine` setting.
+- **A last check before anything leaves.** Every value masked anywhere — a log, an MCP result, an
+  earlier request — is masked again if it is about to go out as it is, even where the detectors missed it
+  this time. That also covers a first name on its own after the full name was seen ("Maria called"),
+  and the last four digits of a known phone or card ("ending in 0137"). What it catches is counted and
+  shown under the replies.
+- **The record is masked text.** `shushkit show` reads `~/.shushkit/sent.jsonl` (yours only, 0600), which
+  holds what was sent, i.e. tokens; the real values come from your local map when you look.
+  `"record": false` in `~/.shushkit/config.json` turns it off.
 
 ## The gateway: one door for everything
 
@@ -59,7 +112,9 @@ shushkit status         # on? running? how many values masked?
 - **Images and PDFs are withheld**, because text inside them can't be masked. `"allow_images": true` in
   `~/.shushkit/config.json` turns that off.
 - **If something can't be masked, it isn't sent.**
-- While it's on, Claude Code's Remote Control is unavailable.
+- While it's on, Claude Code's Remote Control is unavailable. So are `/feedback`, `/bug` and `/share`,
+  the transcript survey and error reports: they would send Claude Code's own, unmasked copy of the
+  conversation. `shushkit off` puts back what `on` changed.
 
 It speaks the Anthropic Messages API, so it covers Claude Code. Cursor and other tools that route
 requests through their own servers can't be covered this way.
@@ -140,7 +195,8 @@ Drop `.shushkit.json` in your project root (or `~/.shushkit/config.json`):
 
 Shushkit lowers the risk; it is not a guarantee.
 
-- A first name on its own ("Maria called"), and names its dictionary doesn't know, outside a labelled field.
+- A first name on its own ("Maria called") before the full name has been seen anywhere, and names its
+  dictionary doesn't know, outside a labelled field.
 - `kill -9` on a wrapped server ends the wrapper, not the server. A normal `kill` reaches it.
 - Fragments the AI computes locally, such as `cut`-ing the last four digits of a phone number.
 - Without the gateway: pasted text, `@` files, images, and commands the hook doesn't cover.
