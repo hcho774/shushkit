@@ -862,7 +862,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 15
+GENERATION = 16
 
 
 def ensure():
@@ -1235,7 +1235,8 @@ def show_html(n=20):
                 seen[k] = seen.get(k, 0) + 1
             blocks.append((b["role"], _snippets(b["text"])))
         if blocks:
-            secs.append((f"{when} · message {e.get('turn')}", blocks,
+            secs.append((f"{when} · {e['model']}" if str(e.get("conv", "")).startswith("mcp:") else
+                         f"{when} · message {e.get('turn')}", blocks,
                          f"The last check caught {len(got)} value(s) the detectors missed." if got else ""))
     kinds = {}
     for k in seen:
@@ -1413,7 +1414,7 @@ def _is_wrapped(e):
     return isinstance(e, dict) and any(str(a).endswith("shushkit-mcp.py") for a in [e.get("command")] + list(e.get("args") or []))
 
 
-def _wrap_entry(e, proxy, npx):
+def _wrap_entry(e, proxy, npx, label="mcp"):
     """The same server, started behind the masking proxy. A remote one (url) is reached through mcp-remote,
     which also does its sign-in in your browser."""
     url = e.get("url") or e.get("serverUrl")
@@ -1428,7 +1429,7 @@ def _wrap_entry(e, proxy, npx):
     else:
         return None
     out = {k: v for k, v in e.items() if k not in ("url", "serverUrl", "headers", "type", "command", "args", "transport")}
-    out.update(command=sys.executable, args=[proxy, "--"] + down)
+    out.update(command=sys.executable, args=[proxy, "--name", label, "--"] + down)
     if "type" in e:
         out["type"] = "stdio"
     return out
@@ -1462,6 +1463,14 @@ def mcp(action=None):
         saved = {}
     proxy, npx = _proxy_script(), shutil.which("npx")
     found = changed = 0
+    use = {}                                          # what each wrapped server has done, from the record
+    for e in _read_jsonl(SENT):
+        if str(e.get("conv", "")).startswith("mcp:"):
+            u = use.setdefault(e["conv"][4:], {"calls": 0, "tokens": set(), "withheld": 0, "first": e["t"]})
+            u["calls"] += 1
+            u["withheld"] += bool(e.get("withheld"))
+            for b in e.get("blocks", []):
+                u["tokens"].update(MS.TOKEN_RE.findall(b.get("text", "")))
     for app, path, key in _mcp_apps():
         d = _read_json(path)
         if d is None:
@@ -1477,7 +1486,7 @@ def mcp(action=None):
             found += 1
             sk = f"{path}::{name}"
             if action == "protect" and not _is_wrapped(e) and proxy:
-                w = _wrap_entry(e, proxy, npx)
+                w = _wrap_entry(e, proxy, npx, f"{app} · {name}")
                 if w is None:
                     print(f"  {app} · {name}: can't wrap this one (no command or url, or npx missing)")
                     continue
@@ -1487,6 +1496,12 @@ def mcp(action=None):
             elif action == "unprotect" and _is_wrapped(e) and sk in saved:
                 servers[name], dirty = saved.pop(sk), True
             state = "protected" if _is_wrapped(servers[name]) else "NOT protected"
+            u = use.get(f"{app} · {name}")
+            if u and _is_wrapped(servers[name]):
+                state += (f" · {u['calls']} result(s) since {time.strftime('%m-%d %H:%M', time.localtime(u['first']))}, "
+                          f"{len(u['tokens'])} value(s) masked" + (f", {u['withheld']} withheld" if u["withheld"] else ""))
+            elif _is_wrapped(servers[name]):
+                state += " · not used since"
             print(f"  {app} · {name}: {state}")
         if dirty:
             _write_json(path, d)

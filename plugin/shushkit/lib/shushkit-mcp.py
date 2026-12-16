@@ -32,6 +32,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
 
@@ -113,6 +114,25 @@ def _mask_result(result, mapping, rev, keep_res, mask_res):
     return out
 
 
+def _record(name, method, out, withheld=False):
+    """So you can see it work (`shushkit show`, `shushkit mcp`): the masked result, never the original."""
+    try:
+        home = os.path.expanduser("~/.shushkit")
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        path = os.path.join(home, "sent.jsonl")
+        text = "[Shushkit withheld this result: it could not be masked]" if withheld else out[:20000]
+        line = json.dumps({"t": int(time.time()), "conv": "mcp:" + name, "model": "MCP · " + name, "turn": method,
+                           "blocks": [{"role": f"{method} result", "text": text}], "withheld": withheld},
+                          ensure_ascii=False) + "\n"
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8", "surrogatepass"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def _pump(src, dst):
     for chunk in iter(lambda: src.readline(), b""):
         dst.write(chunk)
@@ -122,11 +142,14 @@ def _pump(src, dst):
 def main():
     args = sys.argv[1:]
     down = args[args.index("--") + 1:] if "--" in args else args
+    head = args[:args.index("--")] if "--" in args else []
+    name = head[head.index("--name") + 1] if "--name" in head[:-1] else os.path.basename(down[0]) if down else "mcp"
     if not down:
         sys.stderr.write("shushkit-mcp: usage: shushkit-mcp -- <downstream mcp command ...>\n")
         sys.exit(2)
 
     cfg = MS._load_config([])
+    rec = cfg.get("record", True)
     level = cfg.get("level", "standard")
     reversible = cfg.get("reversible", True)
     mask_res, keep_res = MS.setup(cfg, level)
@@ -175,10 +198,14 @@ def main():
         if "method" in msg:                       # a notification, or a request to the agent (sampling, elicitation)
             return {**msg, "params": _mask_strings(msg["params"], text)} if "params" in msg else msg
         asked = pending.pop(str(msg.get("id")), None)
+        msg["_asked"] = asked
         if "error" in msg:                        # "duplicate entry 'maria@…' for key …"
             msg = {**msg, "error": _mask_strings(msg["error"], text)}
         if "result" in msg and asked not in _PROTOCOL:
             msg = {**msg, "result": _mask_result(msg["result"], mapping, rev, keep_res, mask_res)}
+        msg.pop("_asked", None)
+        if rec and asked and asked not in _PROTOCOL:
+            _record(name, asked, json.dumps(msg.get("result", msg.get("error")), ensure_ascii=False))
         return msg
 
     for raw in iter(proc.stdout.readline, b""):   # downstream -> agent
@@ -194,6 +221,8 @@ def main():
             out = out.encode("utf-8", "replace")
         except Exception as e:                    # fail closed: never forward a result we couldn't mask
             sys.stderr.write(f"shushkit-mcp: withheld a result that could not be masked ({type(e).__name__})\n")
+            if rec:
+                _record(name, "result", "", withheld=True)
             if not (isinstance(msg, dict) and "id" in msg):
                 continue
             out = (json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {

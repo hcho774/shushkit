@@ -50,8 +50,8 @@ o = cli("mcp", "protect")
 check("protect: all three protected", o.stdout.count(": protected") == 3, o.stdout + o.stderr)
 c, d = json.load(open(cursor)), json.load(open(desktop))
 db = c["mcpServers"]["db"]
-check("protect: stdio server runs behind the proxy", db["args"][0].endswith("shushkit-mcp.py") and db["args"][1] == "--"
-      and db["args"][2:] == [sys.executable, os.path.join(HERE, "fake_mcp.py")], db)
+check("protect: stdio server runs behind the proxy, named", db["args"][0].endswith("shushkit-mcp.py") and
+      db["args"][1:4] == ["--name", "Cursor · db", "--"] and db["args"][4:] == [sys.executable, os.path.join(HERE, "fake_mcp.py")], db)
 check("protect: env kept", db.get("env") == {"X": "1"})
 sl = c["mcpServers"]["slack"]
 check("protect: remote server through mcp-remote, headers kept", "mcp-remote" in sl.get("args", []) and
@@ -69,6 +69,16 @@ r = subprocess.run([db["command"], *db["args"]], input="".join(json.dumps(m) + "
 check("wrapped server: results come back", '"id": 2' in r.stdout or '"id":2' in r.stdout, r.stdout[-300:] + r.stderr[-300:])
 check("wrapped server: personal data masked", "-PII-" in r.stdout and "Deep Cleaning" in r.stdout, r.stdout[-400:])
 
+SK = os.path.join(home, ".shu" + "shkit")
+rec = [json.loads(x) for x in open(os.path.join(SK, "sent.jsonl"))]
+check("record: each tool result, masked, under the server's name", any(e["conv"] == "mcp:Cursor · db" and "-PII-" in e["blocks"][0]["text"]
+      for e in rec) and not any(e.get("turn") == "initialize" for e in rec), rec[-1:])
+o = cli("mcp")
+check("list: shows what a protected server has done", "Cursor · db: protected · 1 result(s)" in o.stdout and "value(s) masked" in o.stdout, o.stdout)
+check("list: an unused one says so", "not used since" in o.stdout, o.stdout)
+cli("show", "--html")
+page = open(os.path.join(SK, "report.html"), encoding="utf-8").read()
+check("show: MCP results are in the report, by server", "MCP · Cursor · db" in page)
 o = cli("mcp", "unprotect")
 check("unprotect: every entry back exactly", json.load(open(cursor)) == CUR and json.load(open(desktop)) == DESK,
       open(cursor).read())
