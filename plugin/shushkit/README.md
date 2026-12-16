@@ -44,6 +44,7 @@ Check it with `/shushkit:test`. Turn it off with `/shushkit:off`.
 | `/shushkit:level [1-5]` | how much is masked: 1 secrets · 2 + contact details · 3 + people (default) · 4 + your terms list and git name · 5 + every unknown ID |
 | `/shushkit:terms` | opens your list of customers, partners and code names (used at level 4) in your own editor — never through the chat |
 | `/shushkit:private add PATH` | blocks a folder completely, at any level: the AI can't read, search or edit it |
+| `/shushkit:mcp` / `/shushkit:mcp protect` | other AI apps (Claude Desktop, Cursor, Windsurf, VS Code): list their MCP servers, or route them all through the masking proxy — remote ones like Slack too |
 | `/shushkit:on` / `/shushkit:off` | turn the gateway on or off (from the next session) |
 
 Under each reply: `🔒 Shushkit · 12 value(s) masked in this conversation`, or a warning when the

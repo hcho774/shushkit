@@ -34,6 +34,7 @@ Check it with `/shushkit:test`. Turn it off with `/shushkit:off`.
 | `/shushkit:level [1-5]` | how much is masked (below) |
 | `/shushkit:terms` | your list of customers, partners and code names, opened in your own editor |
 | `/shushkit:private add <folder>` | the AI can't read, search or edit that folder at all |
+| `/shushkit:mcp protect` | other AI apps (Claude Desktop, Cursor, Windsurf, VS Code): their MCP servers — Slack, databases, drives — go through the masking proxy |
 
 Under each reply: `🔒 Shushkit level 3 · 12 value(s) masked in this conversation · ⛔ 2 read(s) of a
 private folder blocked`, or a warning when the session isn't protected.
@@ -168,7 +169,7 @@ on `127.0.0.1` only, and refuses a request it can't mask instead of sending it.
 ## Develop
 
 ```bash
-for t in leaks maskstream mcp hook gateway levels; do python3 app/test_$t.py; done
+for t in leaks maskstream mcp hook gateway levels mcpwrap; do python3 app/test_$t.py; done
 bash plugin/sync.sh      # re-sync the plugin's copies after editing app/ or core/
 ```
 

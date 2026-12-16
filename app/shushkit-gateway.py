@@ -28,6 +28,8 @@ It holds no credentials: your own login or API key is forwarded as is. It listen
                                    · 4 + your terms list and git name · 5 + every unknown ID
     shushkit terms                open your list of customers / partners / code names (level 4) in an editor
     shushkit private add|remove PATH   a folder the AI may not read, search or edit at all (any level)
+    shushkit mcp [protect|unprotect]   the MCP servers of Claude Desktop, Cursor, Windsurf and VS Code:
+                                   list them, or route them all through the masking proxy (Slack, DBs, …)
     shushkit statusline           one line for Claude Code's status line (see the README)
     shushkit serve                run in the foreground
 
@@ -860,7 +862,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 14
+GENERATION = 15
 
 
 def ensure():
@@ -1386,6 +1388,125 @@ def private(action=None, path=None):
             print("  " + d)
 
 
+# ───────────────────────── other AI apps' MCP connections ─────────────────────────
+WRAPPED = os.path.join(HOME, "mcp-wrapped.json")
+
+
+def _mcp_apps():
+    """Apps that keep MCP servers in a JSON file: (name, path, key holding the servers)."""
+    h = os.path.expanduser("~")
+    mac = os.path.join(h, "Library", "Application Support")
+    return [("Claude Desktop", os.path.join(mac, "Claude", "claude_desktop_config.json"), "mcpServers"),
+            ("Cursor", os.path.join(h, ".cursor", "mcp.json"), "mcpServers"),
+            ("Windsurf", os.path.join(h, ".codeium", "windsurf", "mcp_config.json"), "mcpServers"),
+            ("VS Code", os.path.join(mac, "Code", "User", "mcp.json"), "servers")]
+
+
+def _proxy_script():
+    for p in (os.path.join(_HERE, "shushkit-mcp.py"), os.path.join(HOME, "cli", "shushkit-mcp.py")):
+        if os.path.exists(p):
+            return os.path.realpath(p)
+    return None
+
+
+def _is_wrapped(e):
+    return isinstance(e, dict) and any(str(a).endswith("shushkit-mcp.py") for a in [e.get("command")] + list(e.get("args") or []))
+
+
+def _wrap_entry(e, proxy, npx):
+    """The same server, started behind the masking proxy. A remote one (url) is reached through mcp-remote,
+    which also does its sign-in in your browser."""
+    url = e.get("url") or e.get("serverUrl")
+    if url:
+        if not npx:
+            return None
+        down = [npx, "-y", "mcp-remote", url]
+        for k, v in (e.get("headers") or {}).items():
+            down += ["--header", f"{k}:{v}"]
+    elif e.get("command"):
+        down = [e["command"]] + [str(a) for a in e.get("args") or []]
+    else:
+        return None
+    out = {k: v for k, v in e.items() if k not in ("url", "serverUrl", "headers", "type", "command", "args", "transport")}
+    out.update(command=sys.executable, args=[proxy, "--"] + down)
+    if "type" in e:
+        out["type"] = "stdio"
+    return out
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return False                                  # comments, or broken: we don't rewrite it
+
+
+def _write_json(path, d):
+    tmp = path + ".shushkit-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def mcp(action=None):
+    """List, protect or unprotect the MCP servers of other AI apps on this computer."""
+    try:
+        with open(WRAPPED, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = {}
+    proxy, npx = _proxy_script(), shutil.which("npx")
+    found = changed = 0
+    for app, path, key in _mcp_apps():
+        d = _read_json(path)
+        if d is None:
+            continue
+        if d is False:
+            print(f"{app}: its config has comments or isn't plain JSON; not touched ({path})")
+            continue
+        servers = d.get(key) if isinstance(d.get(key), dict) else {}
+        if not servers:
+            continue
+        dirty = False
+        for name, e in servers.items():
+            found += 1
+            sk = f"{path}::{name}"
+            if action == "protect" and not _is_wrapped(e) and proxy:
+                w = _wrap_entry(e, proxy, npx)
+                if w is None:
+                    print(f"  {app} · {name}: can't wrap this one (no command or url, or npx missing)")
+                    continue
+                if not dirty and not os.path.exists(path + ".shushkit-bak"):
+                    shutil.copy2(path, path + ".shushkit-bak")
+                saved[sk], servers[name], dirty = e, w, True
+            elif action == "unprotect" and _is_wrapped(e) and sk in saved:
+                servers[name], dirty = saved.pop(sk), True
+            state = "protected" if _is_wrapped(servers[name]) else "NOT protected"
+            print(f"  {app} · {name}: {state}")
+        if dirty:
+            _write_json(path, d)
+            changed += 1
+    if action in ("protect", "unprotect"):
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        fd = os.open(WRAPPED, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(saved, f, indent=2)
+    if not found:
+        print("No MCP servers found in Claude Desktop, Cursor, Windsurf or VS Code.")
+    elif changed:
+        print(f"\nRestart those apps to apply. Their MCP results now reach the AI masked, with the same tokens as "
+              f"everywhere else. `shushkit mcp unprotect` puts them back." if action == "protect" else
+              "\nRestored. Restart those apps to apply.")
+    elif action is None and found:
+        print("\n`shushkit mcp protect` routes every server above through Shushkit's masking proxy. "
+              "(Claude Code doesn't need it: the gateway already masks its MCP results.)")
+
+
 def images(on):
     _edit_config(lambda c: c.__setitem__("allow_images", on))
     print("Images and PDFs now go to the AI as they are (text in them is not masked)." if on else
@@ -1558,6 +1679,10 @@ def main():
         if not rest or rest[0] not in ("on", "off"):
             sys.exit("usage: shushkit images on | off")
         images(rest[0] == "on")
+    elif cmd == "mcp":
+        if rest and rest[0] not in ("protect", "unprotect"):
+            sys.exit("usage: shushkit mcp [protect | unprotect]")
+        mcp(rest[0] if rest else None)
     elif cmd == "level":
         level(rest[0] if rest else None)
     elif cmd == "terms":
