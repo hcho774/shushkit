@@ -31,7 +31,6 @@ AUDIT = [   # 29 common log and data formats
     ("url email", "GET /c?email=maria.h%40gmail.com", ["maria"]),
     ("url name", "GET /search?q=Maria%20Hernandez", ["Maria", "Hernandez"]),
     ("prose name", "Sent reminder to Maria Hernandez", ["Maria", "Hernandez"]),
-    ("KR name field", "고객명: 홍길동", ["홍길동"]),
     ("mysql row", "| 12 | Maria | Hernandez | 1985-03-12 |", ["Maria", "Hernandez", "1985"]),
     ("CSV", "id,first,last\n12,Maria,Hernandez", ["Maria", "Hernandez"]),
     ("SQL params", 'Params: ["Maria","Hernandez","1985-03-12"]', ["Maria", "Hernandez", "1985"]),
@@ -64,11 +63,6 @@ MORE = [
     ("bank: account", '{"accountNumber":"000123456789"}', ["000123456789"]),
     ("clinic: markdown table", "| id | guest | service |\n|---|---|---|\n| 3 | Xqz | Deep Cleaning |", ["Xqz"]),
     ("clinic: csv quoted", 'id,last_name,note\n3,"Vbn, Jr","likes tea with Xqz"', ["Vbn", "Xqz"]),
-    ("KR: prose", "홍길동님 예약이 확정되었습니다", ["홍길동"]),
-    ("KR: kv", "휴대폰=010-9876-5432 이메일=gildong@naver.com", ["9876", "gildong"]),
-    ("KR: rrn", "주민번호 900101-1234567 확인", ["1234567"]),
-    ("KR: landline", "02-345-6789 로 연락", ["345-6789"]),
-    ("KR: table", "id\t이름\t연락처\n1\t홍길동\t01012345678", ["홍길동", "01012345678"]),
     ("ANSI colours", "\x1b[32mcustomer\x1b[39m: \x1b[33m'Xqz Vbn'\x1b[39m", ["Xqz", "Vbn"]),
     ("middle name", "Checked in: Maria Elena R. de la Cruz at desk", ["Maria", "Elena", "Cruz"]),
     ("O'Brien", "Call Sean O'Brien back", ["Sean", "Brien"]),
@@ -88,14 +82,10 @@ MORE = [
     ("base64 JSON", b64('{"customerName":"Xqz Vbn"}'), [b64('{"customerName":"Xqz Vbn"}')[:30]]),
     ("yaml lower case", "customer: xqzim\nname: maria", ["xqzim", "maria"]),
     ("yaml + next field", "customer: xqzim status: ok", ["xqzim"]),
-    ("KR particles", "010-1234-5678로 연락, 메일은maria.h@gmail.com으로, 카드4111111111111111입니다", ["1234", "maria", "4111"]),
-    ("KR particle on a Latin name", "Maria Hernandez님이 예약함", ["Maria", "Hernandez"]),
-    ("KR particle on a learned value", 'customer="Xqz Vbn"\nXqz Vbn에게 발송', ["Xqz"]),
     ("a first name alone, after the full name", 'customer="Maria Hernandez"\nMaria called back about the order', ["Maria"]),
     ("a surname alone, after the full name", "guest: Priya Raghunathan\nRaghunathan asked for a refund", ["Raghunathan"]),
     ("the last 4 of a known phone", "phone=415-555-0137\ncaller's number ending in 0137", ["0137"]),
     ("redacted number displays", "card ****4242 approved, backup xxx-xxx-0199, •••• 1881", ["4242", "0199", "1881"]),
-    ("KR last digits of a known phone", "연락처 010-1234-5678\n끝자리 5678 고객 확인", ["5678"]),
     ("starts like JSON, isn't", "[INFO]] customer=⟦ENTITY-PII-6ecf45ff⟧ email=⟦ENTITY-PII-b6706464⟧", ["⟦ENTITY-PII-cbe5a46e⟧", "gmail"]),
     ("brackets that close early", "{a}} ⟦ENTITY-PII-6ecf45ff⟧ ⟦ENTITY-PII-cf0d8482⟧\n]", ["⟦ENTITY-PII-cbe5a46e⟧", "0137"]),
     ("bare name + phone", '{"id":1,"name":"Xqz","phone":"4155550137"}', ["Xqz", "4155"]),
@@ -122,7 +112,7 @@ KEEP = [
     "name: 'PrismaClientKnownRequestError',", "fileName=report.csv hostname=api-1 serviceName=\"Deep Cleaning\"",
     "Claude Code and the Claude Agent SDK", "switch to Claude Opus 5.5", "Names are the address: send with `x`",
     "`user`: who the user is", "use the `name:` slug, then a `[[name]]` link", "Co-Authored-By: Claude <noreply@anthropic.com>", '"name": "lodash",', '{"name":"api","version":"1.2.0"}',
-    "Content-Type: application/json; charset=utf-8", "v1.2.3.4 released", "이용 고객 수: 12명, 주문 상태: 완료",
+    "Content-Type: application/json; charset=utf-8", "v1.2.3.4 released", 
     "git@github.com:acme/app.git", "fiscal year ending in 2026", "PIN must be 4 digits: ****", "port 5432 ending in 5432", "Chrome/131.0.0.0 Safari/537.36",
 ]
 
@@ -136,8 +126,16 @@ def run(text, *args):
     return r.stdout.decode()
 
 
+_LANG = os.path.join(HERE, "..", "core", "lang")
+LANG_LEAK, LANG_KEEP = [], []
+for _t in sorted(os.listdir(_LANG)) if os.path.isdir(_LANG) else []:
+    if _t.endswith(".test.json"):
+        _d = json.load(open(os.path.join(_LANG, _t), encoding="utf-8"))
+        LANG_LEAK += [tuple(c) for c in _d.get("leak", [])]
+        LANG_KEEP += _d.get("keep", [])
+
 _f = 0
-for title, cases in (("common formats", AUDIT), ("other industries/formats", MORE)):
+for title, cases in (("common formats", AUDIT), ("other industries/formats", MORE), ("other languages", LANG_LEAK)):
     bad = 0
     for name, text, secrets in cases:
         if os.path.exists(os.path.join(_home, "m.json")):
@@ -151,6 +149,7 @@ for title, cases in (("common formats", AUDIT), ("other industries/formats", MOR
     print(f"{title}: {len(cases) - bad}/{len(cases)} masked")
     _f += bad
 bad = 0
+KEEP = KEEP + LANG_KEEP
 for text in KEEP:
     if os.path.exists(os.path.join(_home, "m.json")):
         os.remove(os.path.join(_home, "m.json"))

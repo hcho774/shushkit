@@ -1,0 +1,42 @@
+{
+ "leak": [
+  [
+   "ES: fields",
+   "{\"nombre\":\"Lucía\",\"apellidos\":\"Fernández Ruiz\",\"teléfono\":\"+34 612 345 678\"}",
+   [
+    "Lucía",
+    "Fernández",
+    "612 345"
+   ]
+  ],
+  [
+   "FR: fields",
+   "prénom=Amélie nom=Dubois courriel=amelie@exemple.fr",
+   [
+    "Amélie",
+    "Dubois",
+    "amelie"
+   ]
+  ],
+  [
+   "DE: fields",
+   "{\"Vorname\":\"Jürgen\",\"Nachname\":\"Weißmann\",\"Telefon\":\"030 1234567\"}",
+   [
+    "Jürgen",
+    "Weißmann"
+   ]
+  ],
+  [
+   "PT: fields",
+   "cliente: João Pereira, cpf: 123.456.789-09",
+   [
+    "João",
+    "123.456.789"
+   ]
+  ]
+ ],
+ "keep": [
+  "estado: completado, total: 12",
+  "Bestellung erfolgreich gespeichert"
+ ]
+}

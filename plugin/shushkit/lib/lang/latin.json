@@ -1,0 +1,71 @@
+{
+ "language": "Spanish, French, German, Portuguese, Italian (field names)",
+ "fields": {
+  "person": [
+   "cliente",
+   "paciente",
+   "usuario",
+   "socio",
+   "client",
+   "patient",
+   "utilisateur",
+   "kunde",
+   "patient",
+   "benutzer",
+   "utente"
+  ],
+  "name": [
+   "nombre",
+   "apellido",
+   "apellidos",
+   "nom",
+   "prenom",
+   "vorname",
+   "nachname",
+   "nome",
+   "sobrenome",
+   "cognome"
+  ],
+  "contact": [
+   "telefono",
+   "celular",
+   "movil",
+   "correo",
+   "direccion",
+   "domicilio",
+   "telephone",
+   "portable",
+   "courriel",
+   "adresse",
+   "telefon",
+   "handy",
+   "anschrift",
+   "telefone",
+   "endereco",
+   "indirizzo",
+   "cellulare"
+  ],
+  "id": [
+   "dni",
+   "nie",
+   "nif",
+   "curp",
+   "rfc",
+   "cpf",
+   "nir",
+   "steuernummer",
+   "personalausweis",
+   "codicefiscale",
+   "nascimento",
+   "geburtsdatum",
+   "naissance",
+   "nacimiento"
+  ],
+  "secret": [
+   "contrasena",
+   "motdepasse",
+   "passwort",
+   "senha"
+  ]
+ }
+}

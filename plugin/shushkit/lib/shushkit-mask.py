@@ -14,7 +14,8 @@ you can unmask.
 
 ZERO dependencies: pure Python stdlib. This file is the ONE detection engine; the MCP proxy imports
 it, so a fix here fixes every channel. It finds PII four ways:
-  1. fields     customer="…", {"customerName":"…"}, escaped JSON, phone_number: …, 고객명: …
+  1. fields     customer="…", {"customerName":"…"}, escaped JSON, phone_number: …, and field names in
+                other languages (lang/*.json: Korean, Japanese, Chinese, Spanish, French, German, …)
   2. tables     mysql / psql / CSV / TSV output, by column header (unknown text columns are masked)
   3. patterns   emails, phones, cards (Luhn), SSNs, IPs, JWTs, API keys, DB-URL passwords
   4. names      first + last name in plain text, from a bundled US Census dictionary (names.txt)
@@ -221,8 +222,67 @@ _IDNUM = _w("ssn sin passport dob birth birthday birthdate dateofbirth driverlic
             "cardnumber cardno ccnumber pan cvv cvc accountnumber routingnumber")
 _SECRET = _w("password passwd pwd passphrase secret token jwt apikey accesskey secretkey privatekey "
              "credential credentials authorization cookie")
-_KO = re.compile(r"(?:고객|회원|환자|예약자|수신자|발신자|담당자|주문자|보호자|직원)(?:이름|성함|성명|명)?$|이름$|성명$|성함$|"
-                 r"전화|휴대폰|핸드폰|연락처|주소|이메일|생년월일|생일|주민(?:등록)?번호|여권번호|카드번호|계좌번호|비밀번호")
+
+
+def _load_langs():
+    """Language packs (lang/*.json): field names, honorifics, surnames and number formats of other
+    languages. Data only, so a language is added without touching the code."""
+    d = _find("lang")
+    packs = []
+    for f in sorted(os.listdir(d)) if d and os.path.isdir(d) else []:
+        if f.endswith(".json") and not f.endswith(".test.json"):
+            try:
+                with open(os.path.join(d, f), encoding="utf-8") as fh:
+                    packs.append(json.load(fh))
+            except (OSError, ValueError):
+                sys.stderr.write(f"[shushkit] ignoring language pack {f}: unreadable\n")
+    return packs
+
+
+LANGS = _load_langs()
+_SCRIPT = "".join(dict.fromkeys(p["script"] for p in LANGS if p.get("script")))     # their letters
+_AS = re.compile(r"[\x00-\x7f]")
+
+
+def _ascii(w):
+    return all(ord(c) < 128 for c in w)
+
+
+# words in field names: languages written in Latin letters join the English word lists, the others
+# are matched inside the key (they don't put spaces or capitals between words)
+_FIELD_SUB = {"person": [], "name": [], "contact": [], "id": [], "secret": []}
+_NAME_SUF = []
+for _p in LANGS:
+    for _k, _ws in (_p.get("fields") or {}).items():
+        for _x in _ws:
+            if _ascii(_x):
+                {"person": _PERSON, "name": _NAMEY, "contact": _CONTACT, "id": _IDNUM, "secret": _SECRET}[_k].add(_x)
+            else:
+                _FIELD_SUB[_k].append(_x)
+    _NAME_SUF += [x for x in _p.get("name_suffixes") or [] if x]
+
+
+def _alt(ws):
+    return "|".join(re.escape(w) for w in sorted(set(ws), key=len, reverse=True)) or "(?!)"
+
+
+_L_ID = re.compile(_alt(_FIELD_SUB["id"]))
+_L_SECRET = re.compile(_alt(_FIELD_SUB["secret"]))
+_L_CONTACT = re.compile(_alt(_FIELD_SUB["contact"]))
+_L_NAME = re.compile(rf"(?:{_alt(_FIELD_SUB['person'])})(?:{_alt(_FIELD_SUB['name'] + _NAME_SUF)})?$|"
+                     rf"(?:{_alt(_FIELD_SUB['name'])})$")
+
+
+def _lang_kind(key):
+    """A field named in a language written without spaces between words (Korean "customer name")."""
+    if not _SCRIPT or _ascii(key):
+        return ""
+    for kind, rx in (("id", _L_ID), ("secret", _L_SECRET), ("contact", _L_CONTACT), ("name", _L_NAME)):
+        if rx.search(key):
+            return kind
+    return ""
+
+
 # a person/contact word followed by one of these describes the field, not the person
 _TAIL_OK = _w("type status count total agent version at date time timestamp role level plan tier enabled "
               "required valid verified length limit size index color kind mode state timeout ms format label "
@@ -240,6 +300,8 @@ _SPLIT = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+|[^\W\d_a-zA-Z
 
 def _words(key):
     """customerPhone2 -> [customer, phone]; plurals count as their singular (emails -> email)."""
+    key = unicodedata.normalize("NFC", "".join(c for c in unicodedata.normalize("NFD", key)
+                                                 if unicodedata.category(c) != "Mn"))      # teléfono -> telefono
     ws = [w.lower() for w in _SPLIT.findall(key) if not w.isdigit()]
     ws = [w for w in ws if len(w) > 1 or not w.isascii()] or ws
     return [w[:-2] if w.endswith("sses") else w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us"))
@@ -266,8 +328,9 @@ def _sensitive(key, _cache={}):
 def _classify(key, ws):
     if not ws:
         return ""
-    if _KO.search(key):
-        return "name" if re.search(r"명$|이름$|성함$|자$|고객$|회원$", key) else "contact"
+    kind = _lang_kind(key)
+    if kind:
+        return kind
     last, flat = ws[-1], "".join(ws)
     if flat in _IDNUM or any(w in ("ssn", "dob", "birth", "birthday", "birthdate", "passport", "iban", "cvv")
                              for w in ws) or flat.endswith(("cardnumber", "accountnumber", "routingnumber")):
@@ -333,7 +396,7 @@ _PII = [
                r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place)\b\.?"
                r"(?:,? (?:Apt|Suite|Unit|Ste|#)\.? ?\w+)?"),                                # street address
 ]
-# Korean particles attach directly (010-1234-5678로), so only an ASCII letter or digit is a word edge here
+# particles in Korean and Japanese attach directly to the word, so only an ASCII letter or digit is a word edge here
 _PII = [re.compile(x.pattern, re.A) for x in _PII]
 _NOBODY = re.compile(r"^git@|^(?:no-?reply|do-?not-?reply)@|@users\.noreply\.github\.com$|"
                      r"@(?:[\w-]+\.)*(?:example\.(?:com|org|net)|invalid|test|localhost)$", re.I)
@@ -389,16 +452,34 @@ def _plain(w):
     return "".join(c for c in unicodedata.normalize("NFD", w.lower()) if c.isalpha())
 
 
-_LT = r"[^\W\d_ㄱ-힣]"                                              # a letter, but not Hangul
+_LT = rf"[^\W\d_\u3131-\u318E{_SCRIPT}]"                       # a letter, but not of a script whose particles attach
 _NW = rf"{_LT}(?:{_LT}|['’](?={_LT}))*(?:-{_LT}+)?"
 _WORD = re.compile(_NW)
 _GAP = re.compile(r"(?: |%20|\+)")                                  # inside one written name
 _INITIAL = re.compile(r"(?: |%20|\+)[A-Z]\.?(?=(?: |%20|\+))")
 _SEP = re.compile(r"""\s{0,40}["'`]?\s{0,40}[,|\t;]\s{0,40}["'`]?\s{0,40}""")           # first and last in separate cells
 _HON = re.compile(r"\b(?:Mr|Mrs|Ms|Miss|Dr|Prof)\.? ((?:[A-Z][\w'’-]+)(?: [A-Z][\w'’-]+)?)")
-_KO_SUR = "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국"
-_KO_NAME = re.compile(rf"(?<![가-힣])([{_KO_SUR}][가-힣]{{1,2}})(?=\s?(?:님|씨|고객님|회원님|환자)(?![가-힣]{{2}}))")
-_KO_NOT = _w("고객 회원 이용 선생 사장 주문 담당 기사 원장 실장 부장 과장 대표 하나 이모 고모")
+
+
+def _honorific_names():
+    """Surname (+ given name) right before an honorific, per language pack."""
+    out = []
+    for p in LANGS:
+        sc, sur, hon = p.get("script"), p.get("surnames"), p.get("honorifics")
+        if not (sc and sur and hon):
+            continue
+        lo, hi = (p.get("given") or [1, 2])[:2]
+        gap = r"\s?" if p.get("space_before_given") else ""
+        given = rf"(?:{gap}[{sc}]{{{max(lo, 1)},{hi}}})" + ("?" if lo == 0 else "")
+        tail = rf"(?!{p['not_after_honorific']})" if p.get("not_after_honorific") else ""
+        rx = re.compile(rf"(?<![{sc}])((?:{_alt(sur)}){given})(?=\s?(?:{_alt(hon)}){tail})")
+        out.append((rx, set(p.get("not_names") or [])))
+    return out
+
+
+_LANG_NAMES = _honorific_names()
+_LANG_VALUE = [re.compile(p["name_value"]) for p in LANGS if p.get("name_value")]
+_LANG_PATTERNS = [re.compile(x) for p in LANGS for x in p.get("patterns") or []]
 _OLD_DATE = re.compile(r"(?<![\w-])(?:19\d\d|200\d|201[0-5])([-/.])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?![\w-])")
 _PARTICLE = _w("de la del van von der da di dos el al bin mc")
 
@@ -418,9 +499,11 @@ def _name_spans(text):
     out, i = [], 0
     for m in _HON.finditer(text):
         out.append(m.span(1))
-    for m in _KO_NAME.finditer(text):
-        if m.group(1) not in _KO_NOT:
-            out.append(m.span(1))
+    if _SCRIPT and not text.isascii():
+        for rx, never in _LANG_NAMES:
+            for m in rx.finditer(text):
+                if m.group(1) not in never:
+                    out.append(m.span(1))
     for k, m in enumerate(ws):
         low[k] = _plain(m.group())
     while i < len(ws) - 1:
@@ -507,11 +590,11 @@ def _pair_ok(a, f, b, l):
 
 
 # ───────────────────────── fields (key = value) ─────────────────────────
-_KEYRE = re.compile(r"""(?:(\\{0,8}["'`])([A-Za-z_$가-힣][\w$.\- ]{0,60})\1|(?<![\w$])([A-Za-z_$가-힣][\w$.\-]{0,60}))"""
-                    r"""\s*(=>|[:=])\s*""")
+_KEYRE = re.compile(r"""(?:(\\{0,8}["'`])([A-Za-z_$""" + _SCRIPT + r"""][\w$.\- ]{0,60})\1|(?<![\w$])([A-Za-z_$""" + _SCRIPT + r"""][\w$.\-]{0,60}))"""
+                    r"""\s*(=>|[:=\uff1a\uff1d])\s*""")   # full-width : and = in CJK text
 _QVAL = re.compile(r"""(\\{1,8}["'])(.*?)(?=\1)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`""")
-_UVAL = re.compile(r"""[^\s"',;&}\])|<>`]+""")
-_MORE_NAME = re.compile(r"""(?: (?![\w$.\-]+\s*[:=])[A-Z가-힣][\w'’.\-]*){1,4}""")
+_UVAL = re.compile(r"""[^\s"',;&}\])|<>`\uff0c\u3001\uff1b\u3002]+""")     # also CJK commas and full stops
+_MORE_NAME = re.compile(r"""(?: (?![\w$.\-]+\s*[:=])[A-Z""" + _SCRIPT + r"""][\w'’.\-]*){1,4}""")
 _MORE_ADDR = re.compile(r"""(?:,? (?![\w$.\-]+\s*[:=])[\w#.'\-]+){1,9}""")
 _LABEL = re.compile(r"([A-Za-z]+(?: [A-Za-z]+)?) $")
 _CODE = re.compile(r"^(?:process\.env|os\.environ|\$|<|%|new |await |async |function|this\.|self\.)|^[\w.]+\(|"
@@ -567,7 +650,7 @@ def _field_spans(text, state):
         if m.group(3):
             key = key.rsplit(".", 1)[-1] or key    # req.user.email= -> email
         kind = _sensitive(key)
-        if not kind and m.group(3) and m.group(4) == ":":
+        if not kind and m.group(3) and m.group(4) in (":", "\uff1a"):
             lab = _LABEL.search(text, max(0, m.start() - 40), m.start())     # "Phone number: …"
             if lab and key.lower() in ("number", "no", "address", "birth", "name", "code"):
                 kind = _sensitive(lab.group(1).split()[-1] + "_" + key)
@@ -612,7 +695,7 @@ def _field_spans(text, state):
         if before and before in "`'\"" and m.group(3) and text[m.end():m.end() + 1] == before:
             pos = m.end() + 1                      # `name:` is being talked about, it has no value here
             continue
-        if not q and kind != "secret" and m.group(4) == ":" and _PROSE.match(text, s):
+        if not q and kind != "secret" and m.group(4) in (":", "\uff1a") and _PROSE.match(text, s):
             pos = e                                # "the address: send it with …" is a sentence
             continue
         code = not q and (_CODE.search(text[s:s + 60].split(";")[0]) or _DECL.search(text, max(0, m.start() - 12), m.start()))
@@ -650,7 +733,7 @@ def _skip_value(key, kind, val, quoted, personal=True):
 def _looks_person(val):
     _load_names()
     v = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda x: chr(int(x.group(1), 16)), val)
-    if re.fullmatch(r"[가-힣]{2,4}", v):
+    if any(r.fullmatch(v) for r in _LANG_VALUE):
         return True
     ws = [_plain(w) for w in _WORD.findall(v)]
     if len(ws) == 1 and len(ws[0]) == len(v):
@@ -664,7 +747,7 @@ def _is_personal(key):
 
 
 # ───────────────────────── tables ─────────────────────────
-_CELL_HEAD = re.compile(r"""^["'`]?[A-Za-z_가-힣][\w $.()가-힣-]{0,40}["'`]?$""")
+_CELL_HEAD = re.compile(r"""^["'`]?[A-Za-z_""" + _SCRIPT + r"""][\w $.()""" + _SCRIPT + r"""-]{0,40}["'`]?$""")
 _PLAIN_VAL = re.compile(r"^[\s\d.,:$%+\-/TZ]*$|^(?:null|true|false|yes|no|\\n|y|n)$", re.I)
 _CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
 
@@ -793,6 +876,7 @@ def _plain_spans(text):
             out.append(m.span())
     if has_digit:
         out += [m.span() for m in _CARD.finditer(text) if _luhn(m.group())]
+        out += [m.span() for r in _LANG_PATTERNS for m in r.finditer(text)]
     for r in _SECRETS:
         out += [m.span() for m in r.finditer(text)]
     if has_digit:                                 # what a redacted display leaves: ****1111, xxx-xxx-0137
@@ -894,8 +978,9 @@ class Learned:
         return out
 
 
-_TAIL = re.compile(r"(?i)(?:ending(?: in| with)?|ends? (?:in|with)|last (?:4|four)(?: digits)?(?: (?:are|is|of))?|"
-                   r"끝자리(?:는|가)?|뒷자리(?:는|가)?|뒤 ?4 ?자리(?:는|가)?)[\s:#-]*(\d{4})(?!\d)", re.A)
+_TAIL = re.compile(r"(?i)(?:ending(?: in| with)?|ends? (?:in|with)|last (?:4|four)(?: digits)?(?: (?:are|is|of))?" +
+                   "".join("|" + x for p in LANGS for x in p.get("last_digits") or []) +
+                   r")[\s:#-]*(\d{4})(?!\d)", re.A)
 _CURRENT = set()                                  # ids of `rev`s whose values this very version found
 
 

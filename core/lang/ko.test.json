@@ -1,0 +1,82 @@
+{
+ "leak": [
+  [
+   "KR name field",
+   "고객명: 홍길동",
+   [
+    "홍길동"
+   ]
+  ],
+  [
+   "KR: prose",
+   "홍길동님 예약이 확정되었습니다",
+   [
+    "홍길동"
+   ]
+  ],
+  [
+   "KR: kv",
+   "휴대폰=010-9876-5432 이메일=gildong@naver.com",
+   [
+    "9876",
+    "gildong"
+   ]
+  ],
+  [
+   "KR: rrn",
+   "주민번호 900101-1234567 확인",
+   [
+    "1234567"
+   ]
+  ],
+  [
+   "KR: landline",
+   "02-345-6789 로 연락",
+   [
+    "345-6789"
+   ]
+  ],
+  [
+   "KR: table",
+   "id\t이름\t연락처\n1\t홍길동\t01012345678",
+   [
+    "홍길동",
+    "01012345678"
+   ]
+  ],
+  [
+   "KR particles",
+   "010-1234-5678로 연락, 메일은maria.h@gmail.com으로, 카드4111111111111111입니다",
+   [
+    "1234",
+    "maria",
+    "4111"
+   ]
+  ],
+  [
+   "KR particle on a Latin name",
+   "Maria Hernandez님이 예약함",
+   [
+    "Maria",
+    "Hernandez"
+   ]
+  ],
+  [
+   "KR particle on a learned value",
+   "customer=\"Xqz Vbn\"\nXqz Vbn에게 발송",
+   [
+    "Xqz"
+   ]
+  ],
+  [
+   "KR last digits of a known phone",
+   "연락처 010-1234-5678\n끝자리 5678 고객 확인",
+   [
+    "5678"
+   ]
+  ]
+ ],
+ "keep": [
+  "이용 고객 수: 12명, 주문 상태: 완료"
+ ]
+}

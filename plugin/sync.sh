@@ -13,4 +13,5 @@ cp "$REPO/app/shushkit-gateway.py"           "$LIB/shushkit-gateway.py"
 cp "$REPO/app/hooks/shushkit-display.py"     "$LIB/shushkit-display.py"
 cp "$REPO/core/mask-rules.json"             "$LIB/mask-rules.json"
 cp "$REPO/core/names.txt"                   "$LIB/names.txt"
+rm -rf "$LIB/lang" && mkdir -p "$LIB/lang" && cp "$REPO"/core/lang/*.json "$LIB/lang/" && rm -f "$LIB"/lang/*.test.json
 echo "synced plugin/shushkit/lib/ from app/ + core/"

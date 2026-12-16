@@ -160,7 +160,7 @@ Relax or extend it in `~/.shushkit/config.json` (or a project `.shushkit.json`):
 
 ## What it masks
 
-- **Fields** in any format: `customer="…"`, JSON, escaped JSON, `phone_number: …`, `고객명: …`. Names of
+- **Fields** in any format: `customer="…"`, JSON, escaped JSON, `phone_number: …`, and field names in other languages (Korean, Japanese, Chinese, Spanish, French, German, Portuguese, Italian: `core/lang/*.json`, one file per language). Names of
   fields are understood by word, so `contactPhone1` works without being listed.
 - **Tables**: mysql / psql / CSV / TSV output, by column header. Unknown text columns are masked.
 - **Patterns**: emails, US / Korean / international phones, cards (checksum-verified), SSNs, IPs.

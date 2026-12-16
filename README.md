@@ -137,7 +137,7 @@ See the [plugin README](plugin/shushkit/README.md) for every option.
 
 ## How it decides
 
-- **Fields**, by the words in their name, in any format: `customer="…"`, JSON, YAML, `고객명: …`.
+- **Fields**, by the words in their name, in any format: `customer="…"`, JSON, YAML, and field names in other languages (Korean, Japanese, Chinese, Spanish, French, German, Portuguese, Italian: `core/lang/*.json`, one file per language).
 - **Tables** (mysql, psql, CSV, TSV), by column header. Text columns it doesn't know are masked.
 - **Patterns**: emails, phones, cards (checksum-verified), SSNs, IPs, street addresses, API keys, JWTs.
 - **Names in plain text**: a first name next to a surname, from a bundled dictionary. No ML model.

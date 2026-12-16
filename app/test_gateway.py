@@ -292,14 +292,14 @@ stop(g2)
 # 6) images can be allowed; on/off edits settings safely
 os.makedirs(os.path.join(home, ".claude"))
 sf = os.path.join(home, ".claude", "settings.json")
-json.dump({"env": {"A": "1"}, "hooks": {"x": []}, "한": "글"}, open(sf, "w"))
+json.dump({"env": {"A": "1"}, "hooks": {"x": []}, "ü": "é"}, open(sf, "w"))
 orig = json.load(open(sf))
 json.dump({"allow_images": True}, open(os.path.join(TW, "config.json"), "w"))
 o = cli("on")
 d = json.load(open(sf))
 check("on: setting added, rest kept", d["env"] == {"A": "1", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{PORT}",
       "DISABLE_FEEDBACK_COMMAND": "1", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1", "DISABLE_ERROR_REPORTING": "1"}
-      and d["한"] == "글", o)
+      and d["ü"] == "é", o)
 check("on: gateway running", "running" in cli("status").stdout)
 send(body)
 check("allow_images lets images through", "PIXELS" in sent())
