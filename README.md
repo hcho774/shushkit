@@ -176,7 +176,7 @@ bash plugin/sync.sh      # re-sync the plugin's copies after editing app/ or cor
 
 ## License
 
-Copyright (C) 2026 hcho774. [MIT](LICENSE). Bundled name data: see [NOTICE](NOTICE).
+Copyright (C) 2026 hcho774. [Apache-2.0](LICENSE). Bundled name data: see [NOTICE](NOTICE).
 
 Claude and Claude Code are trademarks of Anthropic. Shushkit is an independent project, not affiliated
 with or endorsed by Anthropic.

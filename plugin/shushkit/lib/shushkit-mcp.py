@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 hcho774
 """shushkit-mcp — a transparent MCP masking proxy (Shushkit for coding agents, channel #2).
 

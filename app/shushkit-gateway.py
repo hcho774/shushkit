@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 hcho774
 """shushkit — the local gateway: one door that everything passes before it reaches the AI.
 
