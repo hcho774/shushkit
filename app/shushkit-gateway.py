@@ -1012,7 +1012,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 20
+GENERATION = 21
 
 
 def ensure():
@@ -1950,16 +1950,26 @@ def main():
             _stop(st)
         print("stopped" if st else "not running")
     elif cmd == "status":
-        st = status()
-        print("every session:", "on" if is_on() else "off", "| this folder:", "on" if is_on([os.path.abspath(LOCAL)]) else "off")
-        print("this session:", "protected" if os.environ.get("ANTHROPIC_BASE_URL") == _url() else
-              "not protected (open a new session)" if is_on() else "not protected (gateway off)")
-        lv = MS.tier(_global_config().get("level", "standard"))
+        st, cfg = status(), _global_config()
+        every, here = is_on(), is_on([os.path.abspath(LOCAL)])
+        this = os.environ.get("ANTHROPIC_BASE_URL") == _url()
+        lv = MS.tier(cfg.get("level", "standard"))
+        name = dict((n, w) for n, w, _ in LEVEL_TABLE).get(lv, "off")
+        if (every or here) and not st:
+            print("⚠ Shushkit is on, but the gateway is not running: Claude Code can't reach the model.\n"
+                  "  Start it: shushkit ensure  (it also starts with your next session)")
+        elif this:
+            print(f"✅ This session is protected (level {lv}: {name}).")
+        elif every or here:
+            print(f"⚠ Shushkit is on (level {lv}: {name}), but this session started before it was: open a new session.")
+        else:
+            print("⚠ Shushkit is off: files the AI reads and text you paste reach it unmasked. Turn it on: shushkit on")
+        print("  sessions:", "every new session" if every else "only in this folder" if here else "none",
+              f"| level: {lv} ({name})", f"| private folders: {len(cfg.get('private') or [])}")
+        print("  gateway:", f"running, {st['requests']} requests, {st['values_masked']} new values masked, "
+              f"{st['images_withheld']} images withheld" if st else "not running")
+        sys.stdout.write("  ")
         codex()
-        print("level:", f"{lv} ({dict((n, w) for n, w, _ in LEVEL_TABLE).get(lv, 'off')})",
-              "| private folders:", len(_global_config().get("private") or []))
-        print("gateway:", f"running on {_url()}, {st['requests']} requests, {st['values_masked']} new values masked, "
-              f"{st['images_withheld']} images withheld (history counts each time it is resent)" if st else "not running")
     else:
         print(__doc__)
 

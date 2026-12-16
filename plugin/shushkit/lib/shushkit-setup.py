@@ -53,6 +53,10 @@ try:
         if not (os.path.islink(dst) and os.readlink(dst) == tgt):
             try:
                 if os.path.lexists(dst):
+                    old = os.readlink(dst) if os.path.islink(dst) else None
+                    # another home's working Shushkit (or a file that isn't ours): leave it alone
+                    if old is None or (os.path.exists(old) and not old.startswith(home + os.sep)):
+                        continue
                     os.remove(dst)
                 os.symlink(tgt, dst)
             except OSError:

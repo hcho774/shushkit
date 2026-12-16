@@ -1,12 +1,11 @@
-# Shushkit — local PII masking for AI coding agents
+# Shushkit
 
-When you develop *with* an AI coding agent, your customers' data leaks to the AI platform without you
-typing a thing: the agent tails your dev-server logs, queries your database, reads your files. Names,
-emails, phone numbers and the contents of `.env` all go to the cloud.
+**Let AI coding agents work on real customer data, without the AI ever seeing it.**
 
-**Shushkit masks that data on your machine, before it reaches the AI.** The agent sees stable tokens;
-you still see the real values. No dependencies, no telemetry: a few standard-library Python files you can
-read end to end.
+Shushkit masks names, emails, phone numbers, ID numbers and secrets **on your machine**, before anything
+reaches the model. The agent works with stable tokens; you see the real values. It works with
+**Claude Code**, **Codex**, and the MCP servers of **Claude Desktop, Cursor, Windsurf and VS Code**.
+No dependencies, no telemetry, Apache-2.0.
 
 ```
 log:      customer="Maria Hernandez" phone=415-555-0137 (142ms) 200 OK
@@ -14,14 +13,30 @@ log:      customer="Maria Hernandez" phone=415-555-0137 (142ms) 200 OK
 AI sees:  customer="⟦ENTITY-PII-7d1e02b4⟧" phone=⟦ENTITY-PII-51c9a0fe⟧ (142ms) 200 OK
 ```
 
-## Quick start
+## Install (30 seconds)
 
+In Claude Code:
 ```
 /plugin marketplace add hcho774/shushkit
 /plugin install shushkit
 ```
-Open a new session, then **one more**: the first turns protection on for the sessions after it.
-Check it with `/shushkit:test`. Turn it off with `/shushkit:off`.
+Open a new session, then **one more**: the first turns protection on for the sessions after it. Then:
+```
+/shushkit:test
+```
+**PASS** means made-up personal data was sent to Claude and never arrived. `/shushkit:off` turns it off.
+
+Also protect **Codex** with `/shushkit:codex on`, and your other AI apps' MCP servers (Slack, databases,
+drives) with `/shushkit:mcp protect`.
+
+## Why
+
+An AI agent sends your customers' data to the cloud without you typing a thing: it tails your dev-server
+logs, queries your database, reads your files. An AI company can promise to filter or forget that data,
+but only after it has arrived. Shushkit stops it from leaving: what it finds never goes out, and
+`/shushkit:show` lets you check exactly what did.
+
+## Commands
 
 | In Claude Code | What it does |
 |---|---|
@@ -66,6 +81,8 @@ Your terms list stays in `~/.shushkit/terms.txt` and is opened in your editor, n
 | **Secret files** — `.env` files and folders, keys, credentials | a hook **blocks** the read |
 | **MCP results** — DB rows, scraped pages | `shushkit-mcp`, a masking proxy in front of any stdio MCP server |
 | **Everything else** — prompts, `@` files, `CLAUDE.md`, file reads, `curl`, failed commands, images | the **gateway**, which masks the request Claude Code sends to the model |
+| **Codex** (CLI and the ChatGPT app) | the same gateway, after `/shushkit:codex on` |
+| **Other AI apps' MCP servers** — Claude Desktop, Cursor, Windsurf, VS Code | `/shushkit:mcp protect` puts the masking proxy in front of each |
 
 The same value gets the same token on every path, so a name in a log line and in a DB row still correlate.
 

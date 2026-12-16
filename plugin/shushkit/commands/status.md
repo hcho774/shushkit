@@ -4,4 +4,4 @@ allowed-tools: Bash(shushkit status:*)
 ---
 !`shushkit status 2>&1`
 
-Summarise this for the user in their language, in two or three short lines. "this session: not protected (open a new session)" means the session started before the gateway was turned on: they should open a new session.
+Summarise this for the user in their language, in two or three short lines. Lead with the first line's verdict, and if it says what to do (open a new session, start the gateway, turn it on), say that.
