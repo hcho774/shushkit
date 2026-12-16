@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 hcho774
 """Claude Code PreToolUse hook — Shushkit for coding agents. Two jobs:
 

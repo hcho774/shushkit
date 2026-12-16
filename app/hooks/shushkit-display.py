@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 hcho774
 """Claude Code MessageDisplay hook: show you real names where the AI wrote tokens, and one status line per
 turn so you can see that Shushkit is working (or that it isn't).

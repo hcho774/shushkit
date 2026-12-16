@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 hcho774
 """Shushkit plugin SessionStart hook — make the CLI available on PATH for plugin-only users.
 
