@@ -135,6 +135,20 @@ MCP servers with `shushkit-mcp`; the hooks and the gateway are for Claude Code.
 
 Tested on macOS with Python 3.15. Linux should work but is untested; Windows is not supported yet.
 
+## One report over many sessions
+
+`/shushkit:report` (or `shushkit report --html`, with `--days N` or `--since`/`--until`) opens a page made from
+the logs on this computer: how many requests went out and what was masked, values that were masked somewhere
+but also went out in the clear (split into the cases the rules allow by design, values learned too late, and
+the ones neither explains), what the AI's tool calls touched on this computer, and the same by tool, project,
+session and conversation. It shows tokens and counts; `shushkit show` shows the real values.
+
+It keeps a summary of each request (counts and tokens, no text) for 180 days (`summary_days` in
+`~/.shushkit/config.json`); the full record of what was sent is trimmed much sooner. What it can't see:
+traffic of apps that doesn't pass the gateway (only their MCP servers, if protected), anything before the
+summary started, whether a masked or missed value is really personal data (that is an estimate), and whether
+a path the AI mentioned was read, for calls recorded before results were logged.
+
 ## Use
 
 ```bash

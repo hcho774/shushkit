@@ -123,6 +123,19 @@ check("shape: names-list word", cls["neither"]["shapes"].get("names-list word") 
 
 check("a heredoc's lines are not commands", GW._commands(json.dumps({"command": "python3 - <<'EOF'\nimport os\nx = 1\nprint(x)\nEOF\nls"})) == ["run code", "search or list"],
       GW._commands(json.dumps({"command": "python3 - <<'EOF'\nimport os\nx = 1\nprint(x)\nEOF\nls"})))
+C = lambda cmd: GW._commands(json.dumps({"command": cmd}))
+for cmd, want in [
+    ("python3 -c \"import os\nprint(os.getcwd())\nfor x in range(3):\n    print(x)\"", ["run code"]),
+    ("bash -c 'cd /tmp && ls -la | sort'", ["shell built-in", "search or list", "text tools"]),
+    ("for f in *.py; do wc -l \"$f\"; done", ["read files"]),
+    ("X=$(git rev-parse HEAD) && echo $X", ["git", "edit files"]),
+    ("timeout 30 npm test 2>&1 | tail -5", ["package manager", "read files"]),
+    ("if [ -f a ]; then cat a; else echo none; fi", ["shell built-in", "read files", "edit files"]),
+    ("ps aux | grep node | awk '{print $2}' | xargs kill", ["process and system", "search or list", "read files", "process and system"]),
+    ("cd app && export A=1 && sleep 2; pgrep -fl x", ["shell built-in", "shell built-in", "process and system", "process and system"]),
+    ("orca terminal list --json", ["agent tools"]),
+]:
+    check(f"command kinds: {cmd[:40]}", C(cmd) == want, C(cmd))
 c = R["computer"]
 check("folders by count", any(k.endswith("proj/a/src") or "proj/a" in k for k in c["folders"]), c["folders"])
 check("sensitive paths touched", c["sensitive"].get("shell history") == 1 and c["sensitive"].get("ssh key") == 1, c["sensitive"])
@@ -155,6 +168,58 @@ out = subprocess.run([sys.executable, os.path.join(HERE, "shushkit-gateway.py"),
                      env=dict(os.environ, HOME=home), timeout=120)
 check("text summary from the CLI", out.returncode == 0 and "requests" in out.stdout, out.stdout + out.stderr)
 check("…with no real value", not [k for k, v in V.items() if v in out.stdout])
+
+# the summary log keeps counts after sent.jsonl is trimmed
+SUMLOG = os.path.join(SK, "summary.jsonl")
+summ = open(SUMLOG).read()
+check("summary log written, one line per request", len(summ.splitlines()) == len(rows) + 1, len(summ.splitlines()))
+check("summary log holds no real value", not [k for k, v in V.items() if v in summ])
+check("summary log holds no message text", "permission denied" not in summ and "hello codex" not in summ and "readme" not in summ)
+check("summary log is private (0600)", stat.S_IMODE(os.stat(SUMLOG).st_mode) == 0o600)
+before = GW.report_data(days=30)
+with open(os.path.join(SK, "sent.jsonl"), "w") as f:         # as if trimmed: only the newest entry is left
+    f.write(json.dumps(rows[-1]) + "\n")
+after = GW.report_data(days=30)
+check("after a trim the totals come from the summary", after["totals"] == before["totals"], (before["totals"], after["totals"]))
+check("after a trim the misses come from the summary", after["misses"] == before["misses"])
+check("coverage: full records start later than the summary", after["coverage"]["sent_first"] > after["coverage"]["first"])
+html2 = open(GW.report_html(days=30), encoding="utf-8").read()
+check("the page says which period is full records and which is the summary", "summary" in html2 and "full record" in html2.lower())
+check("results: read with content, failed, blocked apart", before["computer"]["reads_with_content"] == 1 and
+      before["computer"]["reads_failed"] == 1, before["computer"])
+SECRET_FILE = home + "/." + "e" + "nv"
+GW._append_sent(entry(now - 100, "c7", [b("assistant (tool call)", json.dumps({"file_path": SECRET_FILE}), tool="Read", id="z1"),
+                                         b("tool result", "Shushkit blocked reading it", id="z1", error=True)]))
+check("a call the hook blocked counts as blocked", GW.report_data(days=30)["computer"]["reads_blocked"] == 1)
+# kept by age, per the setting
+json.dump({"summary_days": 10}, open(os.path.join(SK, "config.json"), "w"))
+st = json.load(open(os.path.join(SK, "summary-state.json")))
+st.pop("trimmed_day", None)
+json.dump(st, open(os.path.join(SK, "summary-state.json"), "w"))
+GW.summarize()
+ts = [json.loads(l)["t"] for l in open(SUMLOG)]
+check("summary trimmed by age (summary_days)", min(ts) >= now - 10 * D - 5 and len(ts) >= 5, (len(ts), (now - min(ts)) // D))
+os.remove(os.path.join(SK, "config.json"))
+# two processes summarizing at once: no line twice
+GW._append_sent(entry(now - 50, "c8", [b("user", "x")]))
+GW._append_sent(entry(now - 40, "c8", [b("user", "y")]))
+n0 = len(open(SUMLOG).read().splitlines())
+ps = [subprocess.Popen([sys.executable, "-c", "import importlib.util,sys;s=importlib.util.spec_from_file_location('g',sys.argv[1]);g=importlib.util.module_from_spec(s);s.loader.exec_module(g);g.summarize()",
+                        os.path.join(HERE, "shushkit-gateway.py")], env=dict(os.environ, HOME=home)) for _ in range(4)]
+for x in ps:
+    x.wait(timeout=60)
+check("concurrent summaries: each request once", len(open(SUMLOG).read().splitlines()) == n0 + 2,
+      len(open(SUMLOG).read().splitlines()) - n0)
+# trimming sent.jsonl summarizes what is about to go
+lim = GW.SENT_LIMIT
+GW.SENT_LIMIT = 3000
+for i in range(40):
+    GW._append_sent(entry(now - 30 + i % 20, "c9", [b("user", f"{i} " + "z" * 200)]))
+GW.SENT_LIMIT = lim
+check("…the trim really happened", len(open(os.path.join(SK, "sent.jsonl")).read().splitlines()) < 40)
+GW.summarize()
+check("a trim of sent.jsonl keeps every request in the summary",
+      sum(1 for l in open(SUMLOG) if json.loads(l).get("conv") == "c9") == 40)
 
 # the gateway records what the breakdowns need, from now on
 open(os.path.join(SK, "sent.jsonl"), "w").close()

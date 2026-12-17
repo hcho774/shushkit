@@ -590,6 +590,11 @@ def _append(path, obj, limit):
         finally:
             os.close(fd)
         if size > limit:                                 # keep the newer half
+            if path == SENT:
+                try:
+                    summarize()                          # what is about to go is kept as counts
+                except Exception as e:
+                    sys.stderr.write(f"[shushkit] summary: {type(e).__name__}\n")
             with open(path, "rb") as f:
                 f.seek(size - limit // 2)
                 tail = f.read().split(b"\n", 1)[-1]
@@ -1079,6 +1084,7 @@ def serve(port=None, upstream=None, after=None):
     except OSError:
         pass
     threading.Thread(target=_watch_plugin, args=(srv,), daemon=True).start()
+    threading.Thread(target=_summary_loop, daemon=True).start()
     print(time.strftime("%Y-%m-%d %H:%M:%S ") +
           f"shushkit gateway on http://127.0.0.1:{srv.server_address[1]}  ->  {Handler.upstream.geturl()}", flush=True)
 
@@ -1192,7 +1198,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 24
+GENERATION = 25
 
 
 def _keep(st):
@@ -1795,7 +1801,16 @@ _CMD_KINDS = [(k, MS.re.compile(rf"^(?:{w})$")) for k, w in (
     ("search or list", r"grep|egrep|rg|find|fd|ls|tree|ag|stat|du"),
     ("run code", r"python[\d.]*|node|bun|deno|ruby|php|bash|sh|zsh|make|tsx|ts-node|pytest|java"),
     ("delete or move", r"rm|mv|rmdir|unlink|cp"), ("containers", r"docker|podman|kubectl"),
-    ("edit files", r"echo|printf|tee|touch|mkdir|chmod|patch"))]
+    ("edit files", r"echo|printf|tee|touch|mkdir|chmod|patch|ln|install"),
+    ("shell built-in", r"cd|pushd|popd|export|unset|set|source|\.|alias|type|which|hash|read|let|pwd|umask|ulimit|"
+                       r"test|\[|true|false|return|exit|shift|local|declare|readonly|trap|wait|break|continue|history|fc"),
+    ("process and system", r"ps|pgrep|pkill|kill|killall|lsof|top|launchctl|sleep|date|open|osascript|defaults|plutil|"
+                           r"security|mdfind|sips|screencapture|uname|sw_vers|sysctl|df|id|whoami|hostname|caffeinate|"
+                           r"pmset|log|ulimit|nproc|uptime|say|afplay|pbcopy|pbpaste|xdg-open|systemctl|journalctl"),
+    ("text tools", r"sort|uniq|cut|tr|diff|cmp|md5|shasum|sha256sum|basename|dirname|realpath|readlink|mktemp|column|"
+                   r"comm|paste|join|fold|fmt|nl|rev|seq|expand|iconv|file|split|csplit|yes|bc|expr|printenv|zcat|gzip|"
+                   r"gunzip|tar|zip|unzip|xz"),
+    ("agent tools", r"orca|claude|codex|shushkit|shushkit-mask|shushkit-mcp|gemini|aider|cursor"))]
 _PATH = MS.re.compile(r"(?<![\w.~])(~(?=/)|/)(?:[\w.@+-]+/)*[\w.@+-]+")
 _HEREDOC_BODY = MS.re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2(?=\s|$)", MS.re.S)
 _LEADING = {"sudo", "env", "rtk", "command", "time", "nohup", "exec", "then", "do", "else", "if", "xargs", "{", "("}
@@ -1831,6 +1846,70 @@ def _shape(v, words):
 
 
 def _commands(text):
+    return [k for _, k in _command_names(text)]
+
+
+def _shell_split(cmd):
+    """Top-level commands of a shell line: split at ; & | && || and newlines outside quotes, and the
+    commands inside $( ) and backticks as well. Quoted text (a multi-line `python -c` script) stays in
+    its word."""
+    out, word, words, i, n = [], [], [], 0, len(cmd)
+
+    def end_word():
+        if word:
+            words.append("".join(word))
+            word.clear()
+
+    def end_cmd():
+        end_word()
+        if words:
+            out.append(list(words))
+            words.clear()
+    while i < n:
+        c = cmd[i]
+        if c in "'\"":
+            j = i + 1
+            while j < n and cmd[j] != c:
+                j += 2 if c == '"' and cmd[j] == "\\" else 1
+            word.append(cmd[i + 1:j])
+            i = j + 1
+        elif c == "\\":
+            word.append(cmd[i + 1:i + 2])
+            i += 2
+        elif cmd.startswith("$(", i) or c == "`":
+            depth, j = 1, i + (2 if c == "$" else 1)
+            close = ")" if c == "$" else "`"
+            while j < n and depth:
+                if close == ")" and cmd[j] == "(":
+                    depth += 1
+                elif cmd[j] == close:
+                    depth -= 1
+                j += 1
+            out.extend(_shell_split(cmd[i + (2 if c == "$" else 1):j - 1]))
+            word.append("_")
+            i = j
+        elif c in ";&|\n":
+            end_cmd()
+            i += 1
+        elif c in " \t":
+            end_word()
+            i += 1
+        elif c == "#" and not word:
+            while i < n and cmd[i] != "\n":
+                i += 1
+        else:
+            word.append(c)
+            i += 1
+    end_cmd()
+    return out
+
+
+_STRUCTURE = set("for while until case esac select in function fi done esac } { ( ) then do else elif if ! [[ ]] time".split())
+_WRAP_ARG = {"timeout": 1, "nice": 0, "watch": 0, "xargs": 0, "sudo": 0, "env": 0, "nohup": 0, "command": 0, "exec": 0,
+             "rtk": 0, "builtin": 0, "stdbuf": 0}
+
+
+def _command_names(text):
     try:
         args = json.loads(text)
     except ValueError:
@@ -1840,188 +1919,316 @@ def _commands(text):
         cmd = " ".join(str(x) for x in cmd)
     if not isinstance(cmd, str):
         return []
+    return _classify(_HEREDOC_BODY.sub("", cmd), 0)
+
+
+def _classify(cmd, depth):
     out = []
-    cmd = _HEREDOC_BODY.sub("", cmd)                     # a heredoc's lines are data, not commands
-    for seg in MS.re.split(r"&&|\|\||[;|\n]|\$\(|`", cmd):
-        words = [w for w in seg.strip().split() if not MS.re.match(r"^\w+=", w)]
-        while words and words[0] in _LEADING:
-            words = words[1:]
+    for words in _shell_split(cmd):
+        words = [w for w in words if not (MS.re.match(r"^[A-Za-z_]\w*=", w) or MS.re.match(r"^\d*[<>]", w))]
+        wrapped = False
+        while words and (words[0] in _STRUCTURE or words[0] in _WRAP_ARG or
+                         wrapped and (words[0].startswith("-") or MS.re.fullmatch(r"\d+[smh]?", words[0]))):
+            w = words.pop(0)
+            wrapped = w in _WRAP_ARG                     # `timeout -s 9 30 npm test`: its options, then the command
+            if w in ("for", "case", "select"):
+                words = []                               # `for x in a b c`: a list of words, not a command
         if not words:
             continue
         name = os.path.basename(words[0])
-        if not MS.re.fullmatch(r"[A-Za-z][\w.+-]*", name) or name in ("fi", "done", "esac", "}", "EOF"):
+        if name in ("bash", "sh", "zsh") and len(words) > 2 and words[1] in ("-c", "-lc") and depth < 3:
+            out += _classify(words[2], depth + 1)        # the real commands are in the quoted script
+            continue
+        if name == "eval" and len(words) > 1 and depth < 3:
+            out += _classify(" ".join(words[1:]), depth + 1)
+            continue
+        if not MS.re.fullmatch(r"[A-Za-z\[][\w.+-]*", name) or name in ("EOF",):
             continue                                     # not a command: a closing word or a line of data
-        if name in ("bash", "sh", "zsh") and len(words) > 2 and words[1] in ("-c", "-lc"):
-            continue                                     # the real command is inside the quotes
-        out.append(next((k for k, rx in _CMD_KINDS if rx.match(name)), "other"))
+        out.append((name, next((k for k, rx in _CMD_KINDS if rx.match(name)), "other")))
     return out
 
 
+# ── the summary log: counts and tokens per request, kept long after sent.jsonl has been trimmed ──
+SUMMARY_LOG = os.path.join(HOME, "summary.jsonl")
+SUMMARY_STATE = os.path.join(HOME, "summary-state.json")
+_BLOCKED_RESULT = MS.re.compile(r"^\s*Shushkit (?:blocked|stopped)")
+
+
+def _summary_days():
+    try:
+        return max(1, int(_global_config().get("summary_days", 180)))
+    except (TypeError, ValueError):
+        return 180
+
+
+class _Summarizer:
+    """Turns sent.jsonl entries into one summary line each: no text, no real value. Keeps a little state
+    between runs (when each token first went out, what the model itself wrote per conversation, which
+    folders a conversation uses, tool calls waiting for their result)."""
+
+    def __init__(self, state, mapping, words):
+        self.st, self.mapping, self.words = state, mapping, words
+        for k in ("first_tok", "model", "conv_dirs", "pending"):
+            self.st.setdefault(k, {})
+        self.idx, self.cls, self.home = {}, {}, os.path.expanduser("~")
+        for tok, v in mapping.items():
+            if isinstance(v, str) and len(v) >= 5 and "\n" not in v:
+                m = MS.re.match(r"\w+", v)
+                if m:
+                    self.idx.setdefault(m.group(), []).append((v, tok))
+
+    def _folder(self, pth):
+        key = os.path.dirname(pth)
+        rel = "~/" + os.path.relpath(key, self.home) if key.startswith(self.home + "/") else key
+        return "/".join(rel.split("/")[:4])
+
+    def _class(self, v):
+        if v not in self.cls:
+            lk, lk_old = MS.Learned({}), MS.Learned({})
+            lk._add(v)
+            lk_old._add(v, old=True)
+            self.cls[v] = ("single" if not lk.idx else "multi" if not lk_old.idx else "neither", _shape(v, self.words))
+        return self.cls[v]
+
+    def row(self, e):
+        t, conv = e.get("t") or 0, e.get("conv")
+        mcp = str(conv or "").startswith("mcp:")
+        S = {"t": t, "conv": conv, "tool": _tool_family(e), "mcp": mcp}
+        for k in ("session", "project"):
+            if e.get(k):
+                S[k] = e[k]
+        blocks = e.get("blocks", [])
+        toks = []
+        for bl in blocks:
+            toks += MS.TOKEN_RE.findall(bl.get("text") or "")
+        toks = sorted(set(toks))
+        kinds = {}
+        for k in toks:
+            kd = _kind(self.mapping.get(k, ""))
+            kinds[kd] = kinds.get(kd, 0) + 1
+            self.st["first_tok"].setdefault(k, t)
+        S["tokens"], S["kinds"] = toks, kinds
+        model = set(self.st["model"].get(conv, []))
+        miss = {}
+        cmds, folders, sens = {}, {}, {}
+        outside = {"known": 0, "estimated": 0}
+        res = {"content": 0, "failed": 0, "blocked": 0}
+        calls = 0
+        dirs = self.st["conv_dirs"].setdefault(conv, {})
+        for bl in blocks:
+            text, role = bl.get("text") or "", bl.get("role")
+            if role == "assistant (tool call)":
+                calls += 1
+                if bl.get("id"):
+                    self.st["pending"][bl["id"]] = t
+                for _, kd in _command_names(text):
+                    cmds[kd] = cmds.get(kd, 0) + 1
+                for w in set(MS.re.findall(r"\w+", text)):
+                    for v, tok in self.idx.get(w, ()):
+                        if v in text:
+                            model.add(tok)       # the model wrote it: its own words, not a miss
+                for m in _PATH.finditer(text):
+                    pth = m.group().replace("~", self.home, 1) if m.group().startswith("~") else m.group()
+                    if pth.count("/") < 2:
+                        continue
+                    rel = self._folder(pth)
+                    folders[rel] = folders.get(rel, 0) + 1
+                    if rel.startswith("~/"):
+                        dirs[rel] = dirs.get(rel, 0) + 1
+                    for name, rx in _SENSITIVE:
+                        if rx.search(pth):
+                            sens[name] = sens.get(name, 0) + 1
+                            break
+                    if not pth.startswith(self.home + "/"):
+                        continue                         # system and temporary folders: tools, not your files
+                    if e.get("project"):
+                        if not (pth + "/").startswith(e["project"].rstrip("/") + "/"):
+                            outside["known"] += 1
+                    elif dirs:
+                        guess = max(dirs, key=dirs.get)
+                        if not rel.startswith(guess):
+                            outside["estimated"] += 1
+                continue
+            if role == "tool result" and bl.get("id") and self.st["pending"].pop(bl["id"], None) is not None:
+                res["blocked" if bl.get("error") and _BLOCKED_RESULT.match(text) else
+                    "failed" if bl.get("error") else "content"] += 1
+            for w in set(MS.re.findall(r"\w+", text)):
+                for v, tok in self.idx.get(w, ()):
+                    if tok in model or v not in text:
+                        continue
+                    if not MS.re.search(r"(?<![\w@.])" + MS.re.escape(v) + r"(?![\w@])", text):
+                        continue
+                    first = self.st["first_tok"].get(tok)
+                    c, shape = self._class(v)
+                    miss.setdefault(c if first is not None and t >= first else "late", {})[tok] = shape
+        if model:
+            self.st["model"][conv] = sorted(model)
+        S.update({"calls": calls, "commands": cmds, "folders": _hide_folders(folders, self.mapping),
+                  "sensitive": sens, "outside": outside, "results": res, "misses": miss})
+        if S.get("project"):
+            S["project"] = _hide_values([[S["project"]]], self.mapping)[0][0]
+        return S
+
+
+def _hide_folders(folders, mapping):
+    out = {}
+    for (f,), n in zip(_hide_values([[f] for f in folders], mapping), folders.values()):
+        out[f] = out.get(f, 0) + n
+    return out
+
+
+def summarize():
+    """Bring summary.jsonl up to date with sent.jsonl. Runs in the gateway every few minutes and before
+    sent.jsonl is trimmed, and when a report is made. Safe to run from several processes at once."""
+    import fcntl
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    with open(SUMMARY_LOG + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(SUMMARY_STATE, encoding="utf-8") as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+        done = set(state.get("done") or [])
+        todo, now_keys, count = [], [], {}
+        for e in _read_jsonl(SENT):                      # an entry is known by its content (and how many times
+            h = hashlib.sha256(json.dumps(e, sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+            count[h] = count.get(h, 0) + 1               # the same one came before), not by its time
+            key = f"{h}{count[h]}"
+            now_keys.append(key)
+            if key not in done:
+                todo.append(e)
+        if todo:
+            sm = _Summarizer(state, _real_map(), _dictionary())
+            lines = [json.dumps(sm.row(e), ensure_ascii=False) for e in todo]
+            fd = os.open(SUMMARY_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        state["done"] = now_keys                         # only what sent.jsonl still holds
+        if todo:
+            if len(state["pending"]) > 5000:
+                state["pending"] = dict(sorted(state["pending"].items(), key=lambda kv: kv[1])[-2000:])
+            for k in ("model", "conv_dirs"):
+                if len(state[k]) > 3000:
+                    state[k] = dict(list(state[k].items())[-1500:])
+        day = int(time.time() // 86400)
+        if state.get("trimmed_day") != day and os.path.exists(SUMMARY_LOG):
+            keep_from = time.time() - _summary_days() * 86400
+            kept = [x for x in _read_jsonl(SUMMARY_LOG) if (x.get("t") or 0) >= keep_from]
+            tmp = SUMMARY_LOG + ".tmp"
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+                f.write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in kept))
+            os.replace(tmp, SUMMARY_LOG)
+            state["trimmed_day"] = day
+        tmp = SUMMARY_STATE + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, SUMMARY_STATE)
+        return len(todo)
+
+
+def _summary_loop():
+    wait = 30                                            # soon after start, then every five minutes
+    while True:
+        time.sleep(wait)
+        wait = 300
+        try:
+            summarize()
+        except Exception as e:                           # never let it touch the traffic
+            sys.stderr.write(f"[shushkit] summary: {type(e).__name__}\n")
+
+
 def report_data(days=7, since=None, until=None):
-    """Everything the report shows, from the local logs, read only. Counts, tokens and kinds; no value."""
+    """Everything the report shows, from the summary log (brought up to date first). Counts, tokens, kinds."""
+    try:
+        summarize()
+    except OSError:
+        pass
     now = time.time()
     start = since if since is not None else now - days * 86400
     end = until if until is not None else now + 1
-    rows = sorted(_read_jsonl(SENT), key=lambda e: e.get("t") or 0)
-    inp = [e for e in rows if start <= (e.get("t") or 0) < end]
-    mapping = _real_map()
-    home = os.path.expanduser("~")
-    req = [e for e in inp if not str(e.get("conv", "")).startswith("mcp:")]
+    allrows = _read_jsonl(SUMMARY_LOG)
+    inp = [x for x in allrows if start <= (x.get("t") or 0) < end]
+    sent = _read_jsonl(SENT)
+    sent_first = min((e.get("t") or 0 for e in sent), default=None)
     toks = {}
-    for e in inp:
-        for b in e.get("blocks", []):
-            for k in MS.TOKEN_RE.findall(b.get("text") or ""):
-                toks[k] = toks.get(k, 0) + 1
+    for x in inp:
+        for k in x.get("tokens", []):
+            toks[k] = toks.get(k, 0) + 1
+    mapping = _real_map()
     by_kind = {}
     for k in toks:
-        kind = _kind(mapping.get(k, ""))
-        by_kind[kind] = by_kind.get(kind, 0) + 1
+        kd = _kind(mapping.get(k, ""))
+        by_kind[kd] = by_kind.get(kd, 0) + 1
     blocked = {}
     for x in _read_jsonl(BLOCKED):
         if start <= (x.get("t") or 0) < end:
             blocked[x.get("kind") or "?"] = blocked.get(x.get("kind") or "?", 0) + 1
     caught_all = _read_jsonl(CAUGHT)
-    caught = sum(1 for x in caught_all if start <= (x.get("t") or 0) < end)
+    req = [x for x in inp if not x.get("mcp")]
     totals = {"requests": len(req), "mcp_results": len(inp) - len(req),
-              "conversations": len({e.get("conv") for e in inp}), "values_masked": len(toks),
-              "masked_by_kind": by_kind, "blocked": blocked, "caught": caught}
-
-    # misses: values masked somewhere that also went in the clear (see docs: honest classes, not one number)
-    first_tok = {}
-    for e in rows:
-        for b in e.get("blocks", []):
-            for k in MS.TOKEN_RE.findall(b.get("text") or ""):
-                first_tok.setdefault(k, e.get("t") or 0)
-    seen_words = set()
-    for e in inp:
-        for b in e.get("blocks", []):
-            if b.get("role") != "assistant (tool call)":
-                seen_words.update(MS.re.findall(r"\w+", b.get("text") or ""))
-    words = _dictionary()
-    classes = {k: {"key": k, "count": 0, "tokens": [], "shapes": {}} for k in ("single", "multi", "neither")}
-    late = {"count": 0, "tokens": [], "shapes": {}}
-    for k, v in mapping.items():
-        if not isinstance(v, str) or len(v) < 5 or "\n" in v:
-            continue
-        head = MS.re.match(r"\w+", v)
-        if not head or head.group() not in seen_words:
-            continue
-        rx = MS.re.compile(r"(?<![\w@.])" + MS.re.escape(v) + r"(?![\w@])")
-        model, after, before = set(), 0, 0
-        for e in rows:                                   # all rows: the model may have written it earlier
-            conv = e.get("conv")
-            for b in e.get("blocks", []):
-                t = b.get("text") or ""
-                if v not in t or not rx.search(t):
-                    continue
-                if b.get("role") == "assistant (tool call)":
-                    model.add(conv)
-                elif conv not in model and start <= (e.get("t") or 0) < end:
-                    if k in first_tok and (e.get("t") or 0) >= first_tok[k]:
-                        after += 1
-                    else:
-                        before += 1
-        if not (after or before):
-            continue
-        shape = _shape(v, words)
-        if after:
-            lk, lk_old = MS.Learned({}), MS.Learned({})
-            lk._add(v)
-            lk_old._add(v, old=True)
-            c = classes["single" if not lk.idx else "multi" if not lk_old.idx else "neither"]
-        else:
-            c = late
-        c["count"] += 1
-        c["tokens"].append(k)
-        c["shapes"][shape] = c["shapes"].get(shape, 0) + 1
-    misses = {"classes": [classes["neither"], classes["single"], classes["multi"]], "late": late}
-
-    # what the AI saw of this computer, from the tool calls it made
-    calls, results = [], {}
-    for e in inp:
-        for b in e.get("blocks", []):
-            if b.get("role") == "assistant (tool call)":
-                calls.append((e, b))
-            elif b.get("id") and b.get("role") == "tool result":
-                results[b["id"]] = results.get(b["id"], False) or bool(b.get("error"))
-    folders, sensitive, commands = {}, {}, {}
-    outside = {"known": 0, "estimated": 0}
-    conv_home = {}
-    for e, b in calls:
-        for m in _PATH.finditer(b.get("text") or ""):
-            pth = m.group().replace("~", home, 1) if m.group().startswith("~") else m.group()
-            if pth.count("/") < 2:
-                continue
-            key = os.path.dirname(pth)
-            rel = "~/" + os.path.relpath(key, home) if key.startswith(home + "/") else key
-            rel = "/".join(rel.split("/")[:4])
-            conv_home.setdefault(e.get("conv"), {}).setdefault(rel, 0)
-            conv_home[e.get("conv")][rel] += 1
-    for e, b in calls:
-        t = b.get("text") or ""
-        for kind in _commands(t):
-            commands[kind] = commands.get(kind, 0) + 1
-        ch = {}
-        for r, n in conv_home.get(e.get("conv"), {}).items():
-            if r.startswith("~/"):
-                top = "/".join(r.split("/")[:4])         # ~/a/b/c: where the work happens
-                ch[top] = ch.get(top, 0) + n
-        guess = max(ch, key=ch.get) if ch else None
-        for m in _PATH.finditer(t):
-            pth = m.group().replace("~", home, 1) if m.group().startswith("~") else m.group()
-            if pth.count("/") < 2:
-                continue
-            key = os.path.dirname(pth)
-            rel = "~/" + os.path.relpath(key, home) if key.startswith(home + "/") else key
-            rel = "/".join(rel.split("/")[:4])
-            folders[rel] = folders.get(rel, 0) + 1
-            for name, rx in _SENSITIVE:
-                if rx.search(pth):
-                    sensitive[name] = sensitive.get(name, 0) + 1
-                    break
-            if not pth.startswith(home + "/"):
-                continue                                 # system and temporary folders: tools, not your files
-            if e.get("project"):
-                if not (pth + "/").startswith(e["project"].rstrip("/") + "/"):
-                    outside["known"] += 1
-            elif guess and not rel.startswith(guess):
-                outside["estimated"] += 1
-    with_id = [b for _, b in calls if b.get("id") and b["id"] in results]
-    computer = {"folders": dict(sorted(folders.items(), key=lambda kv: -kv[1])), "sensitive": sensitive,
-                "commands": dict(sorted(commands.items(), key=lambda kv: -kv[1])), "outside": outside,
-                "calls": len(calls), "calls_linked": len(with_id),
-                "reads_with_content": sum(1 for b in with_id if not results[b["id"]]),
-                "reads_failed": sum(1 for b in with_id if results[b["id"]])}
-
+              "conversations": len({x.get("conv") for x in inp}), "values_masked": len(toks),
+              "masked_by_kind": by_kind, "blocked": blocked,
+              "caught": sum(1 for x in caught_all if start <= (x.get("t") or 0) < end)}
+    classes = {k: {"key": k, "count": 0, "tokens": [], "shapes": {}} for k in ("neither", "single", "multi", "late")}
+    seen = {}
+    for x in inp:
+        for c, d in (x.get("misses") or {}).items():
+            for tok, shape in d.items():
+                seen.setdefault(c, {})[tok] = shape
+    for c, d in seen.items():
+        if c == "late":
+            d = {k: v for k, v in d.items() if not any(k in seen.get(o, {}) for o in ("neither", "single", "multi"))}
+        classes[c]["count"] = len(d)
+        classes[c]["tokens"] = sorted(d)
+        for shape in d.values():
+            classes[c]["shapes"][shape] = classes[c]["shapes"].get(shape, 0) + 1
+    misses = {"classes": [classes["neither"], classes["single"], classes["multi"]], "late": classes["late"]}
+    agg = lambda key: _sum_dicts(x.get(key) for x in inp)
+    res = agg("results")
+    computer = {"folders": dict(sorted(agg("folders").items(), key=lambda kv: -kv[1])), "sensitive": agg("sensitive"),
+                "commands": dict(sorted(agg("commands").items(), key=lambda kv: -kv[1])),
+                "outside": {"known": 0, "estimated": 0, **agg("outside")},
+                "calls": sum(x.get("calls", 0) for x in inp), "calls_linked": sum(res.values()),
+                "reads_with_content": res.get("content", 0), "reads_failed": res.get("failed", 0),
+                "reads_blocked": res.get("blocked", 0)}
     tool, project, session, convs = {}, {}, {}, {}
     project_unknown = 0
-    for e in inp:
-        fam = _tool_family(e)
-        tool[fam] = tool.get(fam, 0) + 1
-        mcp = str(e.get("conv", "")).startswith("mcp:")
-        if e.get("project"):
-            project[e["project"]] = project.get(e["project"], 0) + 1
-        elif not mcp:
+    for x in inp:
+        tool[x["tool"]] = tool.get(x["tool"], 0) + 1
+        if x.get("project"):
+            project[x["project"]] = project.get(x["project"], 0) + 1
+        elif not x.get("mcp"):
             project_unknown += 1
-        if e.get("session"):
-            session[e["session"]] = session.get(e["session"], 0) + 1
-        c = convs.setdefault(e.get("conv"), {"requests": 0, "first": e.get("t"), "last": e.get("t"), "values": set(),
-                                             "tool": fam, "project": e.get("project")})
+        if x.get("session"):
+            session[x["session"]] = session.get(x["session"], 0) + 1
+        c = convs.setdefault(x.get("conv"), {"requests": 0, "first": x["t"], "last": x["t"], "values": set(),
+                                             "tool": x["tool"], "project": x.get("project")})
         c["requests"] += 1
-        c["last"] = e.get("t")
-        c["project"] = c["project"] or e.get("project")
-        for b in e.get("blocks", []):
-            c["values"].update(MS.TOKEN_RE.findall(b.get("text") or ""))
+        c["last"] = x["t"]
+        c["project"] = c["project"] or x.get("project")
+        c["values"].update(x.get("tokens", []))
     for c in convs.values():
         c["values"] = len(c["values"])
-    since_fields = next((e.get("t") for e in rows if "tool" in e or "project" in e or "session" in e), None)
-    cov = {"first": rows[0].get("t") if rows else None, "last": rows[-1].get("t") if rows else None,
+    cov = {"first": min((x.get("t") or 0 for x in allrows), default=None), "sent_first": sent_first,
+           "last": max((x.get("t") or 0 for x in allrows), default=None),
            "sent_bytes": os.path.getsize(SENT) if os.path.exists(SENT) else 0, "sent_limit": SENT_LIMIT,
+           "summary_days": _summary_days(),
            "caught_first": min((x.get("t") or 0 for x in caught_all), default=None),
-           "fields_since": since_fields, "start": start, "end": min(end, now)}
+           "fields_since": next((x["t"] for x in sorted(allrows, key=lambda r: r.get("t") or 0)
+                                 if x.get("project") or x.get("session")), None),
+           "start": start, "end": min(end, now)}
     return {"totals": totals, "misses": misses, "computer": computer, "coverage": cov,
             "breakdowns": {"tool": tool, "project": project, "project_unknown": project_unknown,
                            "session": session, "conversation": convs}}
+
+
+def _sum_dicts(ds):
+    out = {}
+    for d in ds:
+        for k, v in (d or {}).items():
+            out[k] = out.get(k, 0) + v
+    return out
 
 
 def _hide_values(rows, mapping):
@@ -2069,8 +2276,8 @@ def report_html(days=7, since=None, until=None):
     def table(head, rows, empty="None."):
         if not rows:
             return f"<p class='n'>{esc(empty)}</p>"
-        return ("<table><tr>" + "".join(f"<th>{esc(h)}</th>" for h in head) + "</tr>" +
-                "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>" for r in rows) + "</table>")
+        return ("<div class='tw'><table><tr>" + "".join(f"<th>{esc(h)}</th>" for h in head) + "</tr>" +
+                "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>" for r in rows) + "</table></div>")
 
     def shapes(d):
         return ", ".join(f"{v} {k}" for k, v in sorted(d.items(), key=lambda kv: -kv[1])) or "—"
@@ -2083,9 +2290,12 @@ def report_html(days=7, since=None, until=None):
         "computer, read only; nothing was sent anywhere. Tokens, kinds and counts only: to see the real value behind a "
         "token, use <code>shushkit show</code>.</p>",
         "<h2>What this can cover</h2><p>",
-        f"The log of what was sent (sent.jsonl) starts at <b>{esc(_day(cov['first']))}</b>. It is trimmed: when it passes "
-        f"{cov['sent_limit'] >> 20} MB the older half is dropped (now {cov['sent_bytes'] >> 10} KB), so a period that starts "
-        "earlier only covers what is left. The last-check log (caught.jsonl) is trimmed the same way at "
+        f"<b>Full records</b> (what was sent, as the AI got it: <code>shushkit show</code>) start at "
+        f"<b>{esc(_day(cov['sent_first']))}</b>: when sent.jsonl passes {cov['sent_limit'] >> 20} MB its older half is "
+        f"dropped (now {cov['sent_bytes'] >> 10} KB). This report is made from the <b>summary</b> of each request "
+        f"(counts and tokens, no text), which starts at <b>{esc(_day(cov['first']))}</b> and is kept "
+        f"{cov['summary_days']} days (<code>summary_days</code> in ~/.shushkit/config.json). Anything before that isn't "
+        "covered. The last-check log (caught.jsonl) is trimmed at "
         f"{CAUGHT_LIMIT >> 20} MB; it starts at {esc(_day(cov['caught_first']))}. Blocked reads (blocked.jsonl) are not trimmed. "
         "Repeated identical messages are logged once per conversation, and apps whose own traffic doesn't pass the gateway "
         "(Cursor's or Claude Desktop's chat; only their MCP servers, if protected) aren't in it at all.</p>",
@@ -2114,8 +2324,9 @@ def report_html(days=7, since=None, until=None):
          f"{esc(', '.join(alarm['tokens'][:50]))}</p>" if alarm["tokens"] else ""),
         "<h2>What the AI saw of this computer</h2>",
         f"<p class='n'>From the text of {co['calls']} tool call(s) the AI made. A path in a tool call means it was "
-        f"mentioned; for {co['calls_linked']} call(s) recorded with their result: {co['reads_with_content']} returned content, "
-        f"{co['reads_failed']} failed. Older entries don't record results, so for them only the mention is known.</p>",
+        f"mentioned. For {co['calls_linked']} call(s) recorded with their result: {co['reads_with_content']} returned content, "
+        f"{co['reads_failed']} failed, {co['reads_blocked']} were blocked by Shushkit. Older entries don't record results, "
+        "so for them only the mention is known.</p>",
         table(["sensitive place", "mentions"], sorted(co["sensitive"].items(), key=lambda kv: -kv[1]), "No sensitive paths."),
         table(["outside the working folder", "mentions"],
               [["exact (working folder recorded)", co["outside"]["known"]],
@@ -2136,12 +2347,17 @@ def report_html(days=7, since=None, until=None):
               hide([[k, c["tool"], c["project"] or "—", c["requests"], c["values"], _day(c["first"]), _day(c["last"])]
                     for k, c in sorted(br["conversation"].items(), key=lambda kv: -(kv[1]["last"] or 0))][:100])),
     ]
-    page = f"""<!doctype html><meta charset="utf-8"><title>Shushkit report</title>
-<style>body{{font:14px -apple-system,system-ui,sans-serif;margin:24px;color:#222;max-width:1100px}}h1{{font-size:20px}}
-h2{{font-size:15px;margin-top:28px;border-top:1px solid #ddd;padding-top:12px}}.sum{{font-size:15px;line-height:1.7}}
-.big{{font-size:22px;font-weight:600}}table{{border-collapse:collapse;margin:8px 0 14px}}td,th{{padding:3px 14px 3px 0;
-text-align:left;vertical-align:top}}th{{color:#777;font-weight:500}}.n{{color:#666}}code{{background:#f0f0f0;padding:0 3px}}
-@media(prefers-color-scheme:dark){{body{{background:#1b1b1b;color:#ddd}}code{{background:#333}}}}</style>
+    page = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shushkit report</title>
+<style>:root{{--bg:#fff;--fg:#1f1f1f;--muted:#5c5c5c;--line:#ddd;--code:#efefef;--alarm:#a33b00}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#1b1b1b;--fg:#e6e6e6;--muted:#a8a8a8;--line:#3a3a3a;--code:#2e2e2e;--alarm:#ff9a5c}}}}
+body{{font:14px -apple-system,system-ui,sans-serif;margin:24px;color:var(--fg);background:var(--bg);max-width:1100px}}
+h1{{font-size:20px}}h2{{font-size:15px;margin-top:28px;border-top:1px solid var(--line);padding-top:12px}}
+.sum{{font-size:15px;line-height:1.7}}.big{{font-size:22px;font-weight:600}}.tw{{overflow-x:auto;max-width:100%}}
+table{{border-collapse:collapse;margin:8px 0 14px}}td,th{{padding:3px 14px 3px 0;text-align:left;vertical-align:top;
+overflow-wrap:anywhere}}th{{color:var(--muted);font-weight:500}}.n{{color:var(--muted)}}p{{overflow-wrap:anywhere}}
+code{{background:var(--code);color:var(--fg);padding:0 3px;border-radius:3px}}
+@media(max-width:600px){{body{{margin:16px}}td,th{{padding-right:8px}}.big{{font-size:19px}}}}</style>
 <h1>Shushkit report</h1>{"".join(parts)}"""
     fd = os.open(SUMMARY, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
