@@ -79,6 +79,16 @@ time.sleep(0.3)
 check("probe: nothing listening is gone", GW._probe(timeout=1) == "gone", GW._probe(timeout=1))
 sleeper.kill()
 
+# 4) a throwaway HOME never touches the real service, whatever command it runs
+real = []
+GW._launchctl = lambda *a: real.append(a) or 0
+os.environ.pop("SHUSHKIT_SERVICE_LABEL", None)
+os.environ.pop("SHUSHKIT_NO_SERVICE", None)
+GW.service_remove()
+GW.service_install()
+check("throwaway HOME: service_remove and service_install don't call launchctl for the real label", not real, real)
+os.environ["SHUSHKIT_NO_SERVICE"] = "1"
+
 # 3) reasons in the log
 GW._log("x")
 check("log lines are timestamped", open(LOG).read().splitlines()[-1][:4].isdigit())

@@ -1228,7 +1228,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 31
+GENERATION = 32
 
 
 def _keep(st):
@@ -1374,6 +1374,8 @@ def service_running():
 
 
 def service_install():
+    if not service_wanted():
+        return False                                     # a throwaway HOME never installs the real service
     import plistlib
     gw = os.path.join(HOME, "cli", "shushkit-gateway.py")
     if not os.path.exists(gw):
@@ -1415,6 +1417,9 @@ def service_install():
 
 def service_remove():
     """Stop restarting the gateway. The gateway itself keeps serving sessions already using it."""
+    if not service_wanted():
+        return False                                     # not this HOME's service (tests, other platforms)
+    _log("service: removing it (the gateway keeps running)")
     was = os.path.exists(_plist())
     _launchctl("bootout", f"gui/{os.getuid()}/{SERVICE_LABEL}")
     try:
