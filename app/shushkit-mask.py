@@ -778,10 +778,10 @@ _CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
 
 class State:
     """What the masker remembers from one line to the next: an open table, a key waiting for its value."""
-    __slots__ = ("pending", "delim", "cols", "md", "code")
+    __slots__ = ("pending", "delim", "cols", "md", "code", "envrun")
 
     def __init__(self):
-        self.pending, self.delim, self.cols, self.md, self.code = "", "", None, False, False
+        self.pending, self.delim, self.cols, self.md, self.code, self.envrun = "", "", None, False, False, 0
 
 
 def _cells(text, d):
@@ -1101,6 +1101,13 @@ def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None
     each span becomes one token, so masking is always reversible."""
     if not text.strip():
         return text
+    if state is not None and state.envrun is not None:   # streaming: env / printenv / export -p, line by line
+        e = _ENV_LINE.match(text)
+        state.envrun = state.envrun + 1 if e and e.group(2).upper() == e.group(2) else 0
+        if e and (state.envrun >= 3 or text.startswith(("declare -", "typeset -"))):
+            if _ENV_PLAIN.match(e.group(2)) or _ENV_HARMLESS.match(e.group(4)) or TOKEN_RE.fullmatch(e.group(4)):
+                return text
+            return e.group(1) + e.group(3) + _tok(e.group(4), mapping, rev) + e.group(3)
     scan = _ANSI.sub(lambda m: " " * len(m.group()), text) if "\x1b" in text else text
     scan = TOKEN_RE.sub(lambda m: "⟦" + " " * (len(m.group()) - 2) + "⟧", scan)   # already masked
     spans, in_table = _table_spans(scan, state) if state is not None else ([], False)
@@ -1172,6 +1179,7 @@ def mask_text(text, mapping, rev, mask_res=(), keep_res=(), use_ner=False):
     """Mask a block of text (several lines), with table / multi-line context."""
     st = State()
     st.code = _source_like(text)
+    st.envrun = None                              # the whole text is here: mask_auto decides on all of it
     return "\n".join(_mask_line(ln, mapping, rev, mask_res, keep_res, use_ner, st) for ln in text.split("\n"))
 
 

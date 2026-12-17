@@ -48,6 +48,35 @@ for c in ("cat ~/.zsh_history", "tail -50 ~/.bash_history", "grep token ~/.zsh_h
           "cp ~/.zsh_history /tmp/h", "cat $HISTFILE", "tail -n 20 ${HISTFILE}", "less ~/.local/share/fish/fish_history", "cat $HOME/.zsh_history",
           "python3 -c \"print(open('" + home + "/.zsh_history').read())\""):
     check(f"Bash `{c}` denied", bash(c))
+# reached indirectly: a variable set earlier on the line, a loop, command substitution, a script it runs
+open(os.path.join(home, ".zsh_history"), "w").write("fake\n")
+ENVF = "." + "e" + "nv"
+open(os.path.join(home, ENVF), "w").write("A=1\n")
+os.makedirs(os.path.join(home, "work"), exist_ok=True)
+W = os.path.join(home, "work")
+open(os.path.join(W, "read.sh"), "w").write("#!/bin/sh\ncat ~/.zsh_history | tail -5\n")
+open(os.path.join(W, "dump.py"), "w").write("import os\nprint(open(os.path.expanduser('~/" + ENVF + "')).read())\n")
+open(os.path.join(W, "build.sh"), "w").write("#!/bin/sh\nnpm run build\necho done\n")
+open(os.path.join(W, "app.py"), "w").write("print('hello')\n")
+open(os.path.join(W, "notes.md"), "w").write("x\n")
+os.chmod(os.path.join(W, "read.sh"), 0o755)
+
+
+def bash_in(c, cwd):
+    out = subprocess.run([sys.executable, HOOK], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": c}}).encode(),
+                         stdout=subprocess.PIPE, cwd=cwd, env=dict(os.environ, HOME=home, CLAUDE_PROJECT_DIR=W), timeout=10).stdout.decode().strip()
+    r = json.loads(out) if out else None
+    return bool(r and r.get("hookSpecificOutput", {}).get("permissionDecision") == "deny")
+
+
+for c in ("f=~/.zsh_history; cat $f", "F=$HOME/.zsh_history && tail -n 3 \"$F\"", "export H=~/.zsh_history; less ${H}",
+          "for f in ~/.zsh_history; do cat $f; done", "cat $(echo ~/.zsh_history)", "tail `printf ~/.zsh_history`",
+          "D=~; cat $D/.zsh_history", "bash read.sh", "sh ./read.sh", "./read.sh", "python3 dump.py", "source read.sh"):
+    check(f"indirect `{c}` denied", bash_in(c, W))
+for c in ("F=notes.md; cat $F", "X=$(git rev-parse HEAD) && echo $X", "bash build.sh", "python3 app.py", "./build.sh",
+          "for f in *.md; do wc -l $f; done", "N=3; tail -n $N notes.md", "cat $(ls *.md)"):
+    check(f"normal `{c}` allowed", not bash_in(c, W))
+
 for p in ("docs/history.md", "src/history.ts", "CHANGELOG.md", "app/models/order_history.py"):
     check(f"Read {p} allowed", not read(p))
 for c in ("git log --oneline", "history", "ls ~/.zsh_sessions"):
@@ -88,6 +117,16 @@ for name, text in forms.items():
     check(f"{name}: every value masked except harmless settings", not left, left)
     gone = [k for k, v in KEEP.items() if v not in out]
     check(f"{name}: harmless settings stay readable", not gone, gone)
+
+# the line-by-line masker (dev-server logs, `shushkit-mask --run`) recognizes it too
+for name, text in forms.items():
+    out = subprocess.run([sys.executable, ENGINE, "--map", os.path.join(home, "s.json")], input=(text + "\n").encode(),
+                         capture_output=True, env=dict(os.environ, HOME=home), timeout=60).stdout.decode()
+    lines = text.splitlines()
+    first_two = "\n".join(lines[:2])
+    left = [k for k, v in SECRETS.items() if v in out and v not in first_two]
+    check(f"stream {name}: values masked (after the first two lines)", not left, left)
+    check(f"stream {name}: harmless settings readable", not [k for k, v in KEEP.items() if v not in out])
 
 # a couple of assignments in code or a Makefile are not a printed environment
 for text in ("CC=gcc\nCFLAGS=-O2 -Wall\n", "MAX_RETRIES=5\nTIMEOUT_MS=3000\nMODE=fast\n"):

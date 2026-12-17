@@ -218,10 +218,75 @@ def _expand(word, cwd):
     return out
 
 
+_ASSIGN = re.compile(r"(?:^|[;&|(\s])(?:export\s+|local\s+|readonly\s+|declare\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)="
+                     r"(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+_FOR = re.compile(r"\bfor\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b")
+_PRINTS = set("echo printf ls find fd realpath readlink dirname basename printenv".split())
+
+
+def _substitute(cmd, cwd, sec):
+    """The command line with what it computes put in place, as far as it can be known before it runs:
+    variables set earlier on the same line (`f=~/.zsh_history; cat $f`), loop lists, and $( ) or backticks
+    whose output is a path they print (`cat $(echo ~/.zsh_history)`)."""
+    vals = {}
+    for m in _ASSIGN.finditer(cmd):
+        vals.setdefault(m.group(1), m.group(2).strip("\"'"))
+    for m in _FOR.finditer(cmd):
+        vals.setdefault(m.group(1), m.group(2).split()[0] if m.group(2).split() else "")
+    out = cmd
+    for _ in range(3):                           # a variable made from another one
+        new = re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda m: vals.get(m.group(1), m.group(0)), out)
+        if new == out:
+            break
+        out = new
+
+    def printed(m):
+        inner = (m.group(1) or m.group(2) or "").strip()
+        words = inner.split()
+        if words and os.path.basename(words[0]) in _PRINTS:
+            return " ".join(w for w in words[1:] if not w.startswith("-"))
+        return m.group(0)
+    return _SUBST.sub(printed, out)
+
+
+def _script_of(name, args, cwd):
+    """A script file this command runs, if it is in the workspace and can be read now: (path, is_shell)."""
+    cand = None
+    if name in ("sh", "bash", "zsh", "source", ".") and args and not args[0].startswith("-"):
+        cand, shell = args[0], True
+    elif _CODE_RUNNERS.match(name) and args and not args[0].startswith("-"):
+        cand, shell = args[0], name in ("sh", "bash", "zsh")
+    elif "/" in name or name.endswith((".sh", ".py")):
+        cand, shell = name, None
+    if not cand:
+        return None
+    path = os.path.realpath(os.path.join(cwd, os.path.expanduser(cand)))
+    roots = [os.path.realpath(r) for r in (cwd, os.environ.get("CLAUDE_PROJECT_DIR") or cwd)]
+    if not any(path == r or path.startswith(r + os.sep) for r in roots) or not os.path.isfile(path):
+        return None
+    try:
+        if os.path.getsize(path) > 256 * 1024:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    if shell is None:
+        first = text.split("\n", 1)[0]
+        shell = not re.search(r"python|node|ruby|perl|php|deno|bun", first) and not path.endswith((".py", ".js", ".rb"))
+    return path, text, shell
+
+
 def _secret_in_command(cmd, cwd, sec, depth=0):
     """Return the secret path a shell command would reveal, or None."""
     if depth > 4:
         return None
+    if depth == 0 and ("$" in cmd or "`" in cmd):
+        sub = _substitute(cmd, cwd, sec)
+        if sub != cmd:
+            hit = _secret_in_command(sub, cwd, sec, depth + 1)
+            if hit:
+                return hit
     bodies = []
 
     def heredoc(m):
@@ -333,6 +398,13 @@ def _segment(seg, cwd, sec, depth):
                 hit = _secret_in_command(a, cwd, sec, depth + 1)
                 if hit:
                     return hit
+    script = _script_of(name, args, cwd) if depth < 3 else None
+    if script:                                   # bash read.sh: what the script itself reads
+        path, text, shell = script
+        here = os.path.dirname(path)
+        hit = _secret_in_command(text, here, sec, depth + 1) if shell else _secret_in_code(text, here, sec)
+        if hit:
+            return hit
     if _CODE_RUNNERS.match(name):
         for k, a in enumerate(args[:-1]):
             if a in ("-c", "-e", "-p", "-pe", "--eval", "--print", "-r", "-ne"):

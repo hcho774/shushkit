@@ -201,7 +201,12 @@ on `127.0.0.1` only, and refuses a request it can't mask instead of sending it.
   see in a private folder.
 - **It doesn't cover tools that route requests through their own servers**, such as Cursor, beyond the logs
   and MCP servers you wrap yourself.
-- **It is not a sandbox.** A program that builds a secret file's path at run time can still open it.
+- **It is not a sandbox.** The hook reads a command before it runs. It follows variables set earlier on the
+  same line, `$( )` that prints a path, and scripts in your workspace that the command runs; it can't follow
+  a path read from a file at run time (`cat $(cat list.txt)`), a script written and run in the same command or
+  kept outside the workspace, or a program that builds the path in code. Shell and console history files
+  (`.zsh_history`, `.bash_history`, psql, python and others) are blocked like `.env` files, and a printed
+  environment (`env`, `export -p`) has its values masked.
 
 ## Develop
 
