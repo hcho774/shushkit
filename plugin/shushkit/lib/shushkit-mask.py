@@ -914,7 +914,9 @@ def _plain_spans(text):
     return out + names
 
 
-_STARRED = re.compile(r"(?<![\w*•])(?:[*•]{2,}|[xX]{3}|[xX]{4})(?:[ -]?(?:[*•]{2,}|[xX]{2,4}))*[ -]?(\d{4})(?![\d\w])")
+# chunks of mask characters, then the last four digits. Atomic and possessive: a long run of x or * must not
+# be split in every possible way (that took minutes and hung the request it was in)
+_STARRED = re.compile(r"(?<![\w*•])(?>(?:[*•]{2,}+|[xX]{3,}+)(?:[ -]?+(?:[*•]{2,}+|[xX]{2,}+))*+)[ -]?(\d{4})(?![\d\w])")
 
 
 def _encoded_spans(text):

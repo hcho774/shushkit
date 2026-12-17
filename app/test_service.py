@@ -89,9 +89,12 @@ try:
 
     os.kill(p1, 9)
     t = time.time()
-    p2 = wait(lambda: pid() if pid() not in (None, p1) else None, 10)
+    SLOW = 3 if os.getloadavg()[0] > 20 else 1               # a loaded machine: allow more time, and say so
+    if SLOW > 1:
+        print(f"  (load average {os.getloadavg()[0]:.0f}: time limits x{SLOW})")
+    p2 = wait(lambda: pid() if pid() not in (None, p1) else None, 10 * SLOW)
     check("a killed gateway is back within seconds", p2, time.time() - t)
-    check("  …within 5 seconds", p2 and time.time() - t < 5, round(time.time() - t, 1))
+    check(f"  …within {5 * SLOW} seconds", p2 and time.time() - t < 5 * SLOW, round(time.time() - t, 1))
 
     sv = supervisor()
     for x in sv:
@@ -119,7 +122,7 @@ try:
     with open(GW + ".tmp", "w") as f:
         f.write(data)
     os.replace(GW + ".tmp", GW)
-    p3 = wait(lambda: pid() if pid() not in (None, p2) else None, 20)
+    p3 = wait(lambda: pid() if pid() not in (None, p2) else None, 20 * SLOW)
     time.sleep(0.5)
     done.append(1)
     th.join()
@@ -156,5 +159,10 @@ finally:
     subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
     subprocess.run(["pkill", "-f", home], capture_output=True)
 
+if _f:
+    try:
+        print("--- test gateway.log tail ---\n" + open(os.path.join(home, ".shushkit", "gateway.log")).read()[-2500:])
+    except OSError:
+        pass
 print(f"\n{_p} passed, {_f} failed")
 raise SystemExit(1 if _f else 0)
