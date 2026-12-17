@@ -160,6 +160,20 @@ after masking, whether each one went out masked or in the clear, with its id, ki
 `shushkit report` shows the miss rate by kind and path. It measures only what you planted, in the shapes you
 planted it; the names are made up but could match a real person's. `shushkit decoy remove` deletes them.
 
+## A record that shows if it was edited
+
+Each request the gateway sends adds a line to `~/.shushkit/chain.jsonl`: the hash of the masked body, chained
+to the line before. Every 500 requests a checkpoint goes to `chain-checkpoints.jsonl`. `shushkit verify`
+walks the chain and says where it breaks; the report shows the range it verified. Old lines are dropped with
+the summary (180 days), and an anchor line keeps the rest verifiable.
+
+What it proves: the local record wasn't edited, cut or reordered afterwards by anything that can't also
+rewrite the whole chain. What it doesn't: anything to someone else. Whoever controls this computer can
+rewrite the whole file. To make it evidence, copy the checkpoints now and then to a place this computer's
+user can't change: email them to someone else, append them to a repository you push to a server that
+refuses force-pushes, or to write-once storage. Then a rewrite shows up as a checkpoint that doesn't match.
+Shushkit doesn't do this for you.
+
 ## Use
 
 ```bash

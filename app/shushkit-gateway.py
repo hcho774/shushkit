@@ -972,6 +972,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                   ensure_ascii=False).encode("utf-8", "surrogatepass")
             except Exception as e:                       # fail closed
                 return self._refuse(400, f"request withheld, it could not be masked ({type(e).__name__})")
+            try:
+                chain_append(body)
+            except OSError as e:
+                sys.stderr.write(f"[shushkit] record: {type(e).__name__}\n")
         self.used = masker if body is not None else None
         with Handler.gate:
             Handler.requests += body is not None
@@ -1224,7 +1228,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 30
+GENERATION = 31
 
 
 def _keep(st):
@@ -1858,6 +1862,132 @@ def show_html(n=20):
                  mapping, top)
 
 
+# ───────────────────────── the tamper-evident record ─────────────────────────
+CHAIN = os.path.join(HOME, "chain.jsonl")
+CHAIN_CP = os.path.join(HOME, "chain-checkpoints.jsonl")
+CHAIN_EVERY = 500                                        # a checkpoint every this many requests
+_GENESIS = "0" * 64
+
+
+def _chain_hash(n, t, body, prev):
+    return hashlib.sha256(f"{n}|{t}|{body}|{prev}".encode()).hexdigest()
+
+
+def _last_line(path):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 4096))
+            tail = f.read().splitlines()
+        return json.loads(tail[-1]) if tail else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def chain_append(body, t=None):
+    """One line for one request sent: the hash of the masked body, chained to the line before."""
+    import fcntl
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    with open(CHAIN + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        last = _last_line(CHAIN)
+        n = (last.get("n", 0) + 1) if last else 1
+        prev = last.get("hash", _GENESIS) if last else _GENESIS
+        t = int(t if t is not None else time.time())
+        digest = hashlib.sha256(body).hexdigest()
+        rec = {"n": n, "t": t, "body": digest, "prev": prev, "hash": _chain_hash(n, t, digest, prev)}
+        fd = os.open(CHAIN, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec) + "\n").encode())
+        finally:
+            os.close(fd)
+        if n % CHAIN_EVERY == 1 or n == 1:
+            _checkpoint(rec)
+
+
+def _checkpoint(rec):
+    fd = os.open(CHAIN_CP, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, (json.dumps({"n": rec["n"], "t": rec["t"], "hash": rec["hash"]}) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def chain_trim(days=None):
+    """Drop lines older than the summary keeps; an anchor line records where the kept part continues from."""
+    import fcntl
+    if not os.path.exists(CHAIN):
+        return
+    cutoff = time.time() - (days or _summary_days()) * 86400
+    with open(CHAIN + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        recs = _read_jsonl(CHAIN)
+        drop = [r for r in recs if not r.get("anchor") and (r.get("t") or 0) < cutoff]
+        if not drop:
+            return
+        last = drop[-1]
+        keep = [r for r in recs if not r.get("anchor") and r["n"] > last["n"]]
+        _checkpoint(last)
+        tmp = CHAIN + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as f:
+            f.write(json.dumps({"anchor": True, "n": last["n"], "t": last["t"], "hash": last["hash"]}) + "\n")
+            f.write("".join(json.dumps(r) + "\n" for r in keep))
+        os.replace(tmp, CHAIN)
+
+
+def chain_verify():
+    """Walk the record. {ok, count, first_t, last_t, break_at, why, checkpoints: {match, mismatch, older}}."""
+    out = {"ok": True, "count": 0, "first_t": None, "last_t": None, "break_at": None, "why": "",
+           "checkpoints": {"match": 0, "mismatch": 0, "older": 0}}
+    try:
+        with open(CHAIN, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    prev, n_prev, seen = _GENESIS, 0, {}
+    for i, ln in enumerate(lines, 1):
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            out.update(ok=False, break_at=i, why="a line that isn't a record")
+            break
+        if r.get("anchor"):
+            if i != 1:
+                out.update(ok=False, break_at=i, why="an anchor in the middle")
+                break
+            prev, n_prev = r.get("hash"), r.get("n", 0)
+            seen[r.get("n")] = r.get("hash")
+            continue
+        if r.get("n") != n_prev + 1:
+            out.update(ok=False, break_at=i, why=f"record {n_prev + 1} is missing (found {r.get('n')})")
+            break
+        if r.get("prev") != prev:
+            out.update(ok=False, break_at=i, why="does not follow the record before it")
+            break
+        if _chain_hash(r["n"], r["t"], r["body"], r["prev"]) != r.get("hash"):
+            out.update(ok=False, break_at=i, why=f"record {r['n']} was changed")
+            break
+        prev, n_prev = r["hash"], r["n"]
+        seen[r["n"]] = r["hash"]
+        out["count"] += 1
+        out["first_t"] = out["first_t"] or r["t"]
+        out["last_t"] = r["t"]
+    lo = min(seen) if seen else None
+    for cp in _read_jsonl(CHAIN_CP):
+        n = cp.get("n")
+        if lo is None or n < lo:
+            out["checkpoints"]["older"] += 1
+        elif n in seen:
+            out["checkpoints"]["match" if seen[n] == cp.get("hash") else "mismatch"] += 1
+        else:
+            out["checkpoints"]["older" if not out["ok"] else "mismatch"] += 1
+    if out["checkpoints"]["mismatch"]:
+        out["ok"] = False
+        out["why"] = out["why"] or "a checkpoint doesn't match the record"
+    return out
+
+
 # ───────────────────────── decoys: made-up people to measure the miss rate ─────────────────────────
 DECOYS = os.path.join(HOME, "decoys.json")
 DECOY_LOG = os.path.join(HOME, "decoy.jsonl")
@@ -2327,6 +2457,10 @@ def summarize():
             with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
                 f.write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in kept))
             os.replace(tmp, SUMMARY_LOG)
+            try:
+                chain_trim()
+            except (OSError, ValueError, KeyError):
+                pass
             state["trimmed_day"] = day
         tmp = SUMMARY_STATE + ".tmp"
         with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
@@ -2437,7 +2571,8 @@ def report_data(days=7, since=None, until=None):
             row = dec[key].setdefault(val or "?", [0, 0])
             row[0] += 1
             row[1] += miss
-    return {"totals": totals, "misses": misses, "computer": computer, "coverage": cov, "decoys": dec,
+    chain = chain_verify()
+    return {"totals": totals, "misses": misses, "computer": computer, "coverage": cov, "decoys": dec, "chain": chain,
             "breakdowns": {"tool": tool, "project": project, "project_unknown": project_unknown,
                            "session": session, "conversation": convs}}
 
@@ -2518,6 +2653,14 @@ def report_html(days=7, since=None, until=None):
         f"{CAUGHT_LIMIT >> 20} MB; it starts at {esc(_day(cov['caught_first']))}. Blocked reads (blocked.jsonl) are not trimmed. "
         "Repeated identical messages are logged once per conversation, and apps whose own traffic doesn't pass the gateway "
         "(Cursor's or Claude Desktop's chat; only their MCP servers, if protected) aren't in it at all.</p>",
+        "<h2>The record of what was sent</h2>",
+        (f"<p>{R['chain']['count']} request(s) from {esc(_day(R['chain']['first_t']))} to {esc(_day(R['chain']['last_t']))}: "
+         + ("<b>intact</b>" if R["chain"]["ok"] else f"<b>broken at line {R['chain']['break_at']}</b> ({esc(R['chain']['why'])})")
+         + f". Checkpoints: {R['chain']['checkpoints']['match']} match, {R['chain']['checkpoints']['mismatch']} don't, "
+         f"{R['chain']['checkpoints']['older']} are older than the record. <code>shushkit verify</code> checks it again. "
+         "It shows the record wasn't edited by anything that can't rewrite the whole chain; it proves nothing to anyone "
+         "else unless the checkpoints are kept where this computer's user can't change them.</p>"
+         if R["chain"]["count"] else "<p class='n'>No record yet.</p>"),
         "<h2>Totals</h2>",
         table(["", "count"], [["requests to the AI (Claude Code, Codex)", tot["requests"]],
                               ["MCP results (other apps' servers)", tot["mcp_results"]],
@@ -3127,6 +3270,17 @@ def main():
             print("Opened the report in the browser." if _open(show_html(n or 20)) else f"Report written to {REPORT}")
         else:
             show(n or 3)
+    elif cmd == "verify":
+        v = chain_verify()
+        if not v["count"] and v["ok"]:
+            print("no record yet")
+        else:
+            print(f"{v['count']} request(s) recorded, {_day(v['first_t'])} to {_day(v['last_t'])}: "
+                  + ("intact" if v["ok"] else f"BROKEN at line {v['break_at']}: {v['why']}"))
+            c = v["checkpoints"]
+            print(f"checkpoints: {c['match']} match, {c['mismatch']} don't, {c['older']} older than the record "
+                  "(compare ~/.shushkit/chain-checkpoints.jsonl with a copy kept elsewhere to detect a rewrite)")
+        sys.exit(0 if v["ok"] else 1)
     elif cmd == "decoy":
         sub = rest[0] if rest else ""
         if sub == "new":
