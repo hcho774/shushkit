@@ -42,6 +42,8 @@ wrote is sent back exactly as it wrote it.
 If something can't be masked the request is refused, never sent raw. Zero dependencies.
 """
 import base64
+import errno
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -82,6 +84,8 @@ def _load_engine():
                     with open(part, "rb") as f:
                         h.update(f.read())
             m.FINGERPRINT = h.hexdigest()
+            m.BUILT = int(max(os.path.getmtime(x) for x in
+                              (p, os.path.realpath(__file__), m._find("names.txt"), m._find("mask-rules.json")) if x))
             return m
     sys.exit("shushkit: cannot find shushkit-mask.py (the masking engine)")
 
@@ -818,7 +822,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "values_masked": getattr(m, "masked_values", 0), "images_withheld": getattr(m, "images", 0),
                                     "caught": getattr(m, "caught", 0),
                                     "up_seconds": int(time.time() - self.started), "upstream": self.upstream.geturl(),
-                                    "engine": MS.FINGERPRINT[:12], "generation": GENERATION,
+                                    "engine": MS.FINGERPRINT[:12], "generation": GENERATION, "built": MS.BUILT,
                                     "level": getattr(m, "tier", None)})
         body = None
         if self.command in ("POST", "PUT", "PATCH"):
@@ -932,22 +936,71 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    allow_reuse_port = True          # the next version listens before this one lets go: no gap
     request_queue_size = 64
 
     def handle_error(self, request, client_address):     # no tracebacks: they can quote request data
         sys.stderr.write(f"[shushkit] connection error: {sys.exc_info()[0].__name__}\n")
 
 
-def serve(port=None, upstream=None):
+def _log(msg):
+    sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    sys.stderr.flush()
+
+
+def serve(port=None, upstream=None, after=None):
+    """`after`: the pid of the gateway this one replaces. It is ready before that one is told to stop, and
+    takes the port the moment it is freed, so requests in between are refused for milliseconds, not seconds."""
     cfg = _global_config()
     Handler.upstream = urllib.parse.urlparse(upstream or os.environ.get("SHUSHKIT_UPSTREAM")
                                              or cfg.get("gateway_upstream") or UPSTREAM)
     Handler.tls = _tls()
-    srv = Server(("127.0.0.1", port if port is not None else _port(cfg)), Handler)
+    addr = ("127.0.0.1", port if port is not None else _port(cfg))
+    if not after and status(addr[1], timeout=1):          # sharing the port is only for a handover
+        _log("gateway already running: this one exits")
+        return
+    if after:
+        try:
+            open(os.path.join(HOME, f"gateway.ready.{os.getpid()}"), "w").close()
+        except OSError:
+            pass
+    end = time.time() + (20 if after else 3)
+    while True:
+        try:
+            srv = Server(addr, Handler)
+            break
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+            if time.time() > end:
+                st = status(addr[1], timeout=1)
+                _log("gateway already running (pid %s): this one exits" % (st or {}).get("pid") if st else
+                     f"port {addr[1]} is taken by another program: gateway not started")
+                return
+            time.sleep(0.02)
+    try:
+        os.remove(os.path.join(HOME, f"gateway.ready.{os.getpid()}"))
+    except OSError:
+        pass
     threading.Thread(target=_watch_plugin, args=(srv,), daemon=True).start()
-    print(f"shushkit gateway on http://127.0.0.1:{srv.server_address[1]}  ->  {Handler.upstream.geturl()}", flush=True)
-    # when asked to stop, free the port for the next version but let replies in progress finish
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") +
+          f"shushkit gateway on http://127.0.0.1:{srv.server_address[1]}  ->  {Handler.upstream.geturl()}", flush=True)
+
+    def _stopping(*_):
+        # free the port at once for the next version, but let replies in progress finish
+        def go():
+            srv.shutdown()
+            srv.socket.setblocking(False)                 # connections already queued here: answer them
+            while True:
+                try:
+                    req, client = srv.socket.accept()
+                except OSError:
+                    break
+                req.setblocking(True)
+                srv.process_request(req, client)
+            srv.socket.close()
+        threading.Thread(target=go, daemon=True).start()
+    signal.signal(signal.SIGTERM, _stopping)
     try:
         srv.serve_forever(poll_interval=0.1)
     except KeyboardInterrupt:
@@ -1012,26 +1065,49 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 21
+GENERATION = 22
+
+
+def _keep(st):
+    """Leave the running gateway alone? Yes unless this copy is a newer release, or the same release
+    with a newer build of the engine (an update). Never replace a newer one: sessions opened before an
+    update still run the old copy, and two copies replacing each other would cut every session off."""
+    gen = int(st.get("generation") or 0)
+    if gen != GENERATION:
+        return gen > GENERATION
+    return st.get("engine") == MS.FINGERPRINT[:12] or int(st.get("built") or 0) >= MS.BUILT
 
 
 def ensure():
     """Start the gateway in the background unless it's running; replace it after an engine update."""
     st = status()
-    if st and (st.get("engine") == MS.FINGERPRINT[:12] or int(st.get("generation") or 0) > GENERATION):
+    if st and _keep(st):
         return st
-    if st:
-        _stop(st)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
-    with open(os.path.join(HOME, "gateway.log"), "a") as log:
-        subprocess.Popen([sys.executable, os.path.realpath(__file__), "serve"], stdin=subprocess.DEVNULL, stdout=log,
-                         stderr=log, start_new_session=True, cwd=os.path.expanduser("~"))
-    for _ in range(100):
-        time.sleep(0.05)
+    with open(os.path.join(HOME, "ensure.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)                 # sessions start together: one of them does it
         st = status()
-        if st:
+        if st and _keep(st):
             return st
-    return None
+        cmd = [sys.executable, os.path.realpath(__file__), "serve"] + (["--after", str(st["pid"])] if st else [])
+        with open(os.path.join(HOME, "gateway.log"), "a") as log:
+            new = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                                   cwd=os.path.expanduser("~"))
+        if st:
+            ready = os.path.join(HOME, f"gateway.ready.{new.pid}")
+            for _ in range(200):                         # the new one has loaded and waits for the port
+                if os.path.exists(ready) or new.poll() is not None:
+                    break
+                time.sleep(0.05)
+            _stop(st)
+        for _ in range(200):
+            time.sleep(0.05)
+            st = status(timeout=0.5)
+            if st and st.get("pid") == new.pid:
+                return st
+            if new.poll() is not None:
+                return status()
+        return status()
 
 
 def _stop(st):
@@ -1040,7 +1116,8 @@ def _stop(st):
     except (OSError, ValueError, KeyError):
         return
     for _ in range(40):
-        if not status(timeout=0.2):
+        now = status(timeout=0.2)
+        if not now or now.get("pid") != st.get("pid"):
             return
         time.sleep(0.05)
 
@@ -1873,7 +1950,7 @@ def statusline():
 def main():
     cmd, rest = (sys.argv[1] if len(sys.argv) > 1 else "status"), sys.argv[2:]
     if cmd == "serve":
-        serve()
+        serve(after=rest[1] if rest[:1] == ["--after"] and len(rest) > 1 else None)
     elif cmd == "ensure":                                # from the SessionStart hook: quiet, only if in use
         if is_on() or is_on([os.path.join(os.environ.get("CLAUDE_PROJECT_DIR") or ".", LOCAL)]) or os.environ.get("ANTHROPIC_BASE_URL") == _url():
             ensure()
