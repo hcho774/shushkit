@@ -20,6 +20,8 @@ It holds no credentials: your own login or API key is forwarded as is. It listen
     shushkit status               is it on, is it running, what has it masked (counts only)
     shushkit show [N]             what the AI actually received in the last N requests, tokens next to
                                    the real values (only on your screen)
+    shushkit report [--days N | --since YYYY-MM-DD --until YYYY-MM-DD] [--html]
+                                  one report over many sessions: masked, missed, what the AI saw
     shushkit check FILE           what the AI would see of a file of yours, before you use it (or `-`)
     shushkit test                 a real check: plants made-up personal data, has Claude read it through
                                    the gateway, and confirms the model never received it
@@ -289,9 +291,11 @@ class Masker:
                                   "images": flat.count("[Shushkit withheld this "),
                                   "caught": prev.get("caught", 0) + caught, "t": time.time()}
 
-    def record(self, body):
-        """Keep what was sent, so you can look at it (`shushkit show`). Only what is new in this request:
-        Claude Code resends the whole conversation every turn. Masked text only; never the originals."""
+    def record(self, body, session=None, tool=None):
+        """Keep what was sent, so you can look at it (`shushkit show`, `shushkit report`). Only what is new in
+        this request: Claude Code resends the whole conversation every turn. Masked text only; never the
+        originals. Also which session, tool and working folder it came from, and for tool calls the tool's
+        name and whether its result was an error (for the report: a path mentioned vs a file read)."""
         if not self.cfg.get("record", True) or not isinstance(body.get("messages"), list) or not body["messages"]:
             return
         msgs = body["messages"]
@@ -301,26 +305,39 @@ class Masker:
         self.convs[conv] = len(msgs)
         texts = []
 
-        def walk(o, role):
+        def walk(o, role, extra=None):
             if isinstance(o, str):
                 if o.strip():
-                    texts.append({"role": role, "text": o[:20000]})
+                    texts.append({"role": role, "text": o[:20000], **(extra or {})})
             elif isinstance(o, list):
                 for x in o:
-                    walk(x, role)
+                    walk(x, role, extra)
             elif isinstance(o, dict):
                 kind = o.get("type")
                 if kind in _MODEL_ONLY or (role == "assistant" and kind == "text"):
                     return                                   # what the model wrote is not what we sent
                 if kind in ("tool_use", "mcp_tool_use"):
-                    return walk(json.dumps(o.get("input"), ensure_ascii=False), "assistant (tool call)")
+                    return walk(json.dumps(o.get("input"), ensure_ascii=False), "assistant (tool call)",
+                                {"tool": o.get("name"), "id": o.get("id")})
+                if kind in ("function_call", "custom_tool_call", "local_shell_call"):          # Codex
+                    args = o.get("arguments", o.get("input", o.get("action")))
+                    return walk(args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                                "assistant (tool call)", {"tool": o.get("name") or kind, "id": o.get("call_id")})
+                if kind in ("tool_result", "function_call_output", "custom_tool_call_output"):
+                    res = {"id": o.get("tool_use_id") or o.get("call_id"), **({"error": True} if o.get("is_error") else {})}
+                    for k, v in o.items():
+                        if k not in _RAW_KEYS and k != "call_id":
+                            walk(v, "tool result", res)
+                    return
                 for k, v in o.items():
                     if k not in _RAW_KEYS:
-                        walk(v, "tool result" if kind == "tool_result" else role)
+                        walk(v, role, extra)
         for m in new:
             walk(m.get("content"), m.get("role", "?"))
-        _append_sent({"t": int(time.time()), "conv": conv, "model": body.get("model"), "turn": len(msgs),
-                      "blocks": texts})
+        e = {"t": int(time.time()), "conv": conv, "model": body.get("model"), "turn": len(msgs), "blocks": texts}
+        where = _working_folder(body)
+        e.update({k: v for k, v in (("session", session), ("tool", tool), ("project", where)) if v})
+        _append_sent(e)
 
     @staticmethod
     def _mk(kind, value):
@@ -501,8 +518,8 @@ class Masker:
                         {"role": (x.get("role") or x.get("type") or "?") if isinstance(x, dict) else "user",
                          "content": [x] if isinstance(x, dict) else x}
                         for x in (out.get("input") if isinstance(out.get("input"), list) else [out.get("input")])
-                        if not (isinstance(x, dict) and (x.get("type") in ("reasoning",) or x.get("role") == "assistant"
-                                                         or x.get("type") in ("function_call", "custom_tool_call")))]})
+                        if not (isinstance(x, dict) and (x.get("type") in ("reasoning",) or x.get("role") == "assistant"))]},
+                        session, "codex")
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass
                 if session and isinstance(out.get("input"), list):
@@ -536,7 +553,7 @@ class Masker:
                 if isinstance(body.get("tools"), list):
                     out["tools"] = self._schema(body["tools"])
                 try:
-                    self.record(out)
+                    self.record(out, session, "claude-code")
                 except (OSError, ValueError, TypeError):
                     pass                                 # a full disk must not stop the work
                 if session and body.get("messages"):
@@ -582,13 +599,46 @@ def _append(path, obj, limit):
             os.replace(tmp, path)
 
 
+SENT_LIMIT = 8 << 20        # past this, the older half of sent.jsonl is dropped
+CAUGHT_LIMIT = 1 << 20
+
+
 def _append_sent(obj):
-    _append(SENT, obj, 8 << 20)
+    _append(SENT, obj, SENT_LIMIT)
+
+
+_CWD = (MS.re.compile(r"(?:Primary )?[Ww]orking directory:\s*(\S[^\n]*?)\s*$", MS.re.M),
+        MS.re.compile(r"<cwd>\s*([^<\n]+?)\s*</cwd>"))
+
+
+def _working_folder(body):
+    """The session's working folder, as the agent itself stated it in the request (system prompt or
+    Codex's environment context)."""
+    found = []
+
+    def walk(o, depth=0):
+        if found or depth > 6:
+            return
+        if isinstance(o, str):
+            for rx in _CWD:
+                m = rx.search(o)
+                if m:
+                    found.append(m.group(1).strip())
+                    return
+        elif isinstance(o, list):
+            for x in o[:40]:
+                walk(x, depth + 1)
+        elif isinstance(o, dict):
+            for v in o.values():
+                walk(v, depth + 1)
+    walk(body.get("system"))
+    walk((body.get("messages") or [])[:3])
+    return found[0] if found else None
 
 
 def _note_caught(tok):
     try:
-        _append(CAUGHT, {"t": int(time.time()), "token": tok}, 1 << 20)
+        _append(CAUGHT, {"t": int(time.time()), "token": tok}, CAUGHT_LIMIT)
     except OSError:
         pass
 
@@ -1723,6 +1773,397 @@ def show_html(n=20):
                  mapping, top)
 
 
+# ───────────────────────── one report over many sessions ─────────────────────────
+SUMMARY = os.path.join(HOME, "summary.html")
+BLOCKED = os.path.join(HOME, "blocked.jsonl")
+_SENSITIVE = [
+    ("shell history", MS.re.compile(r"(?:^|/)(?:\.(?:zsh_|bash_|sh_|ksh_|z|psql_|mysql_|python_|node_repl_|sqlite_|rediscli_|irb_)?history|fish_history)$|/\.zsh_sessions/")),
+    ("ssh key", MS.re.compile(r"/\.ssh/(?!known_hosts$|config$)[^/]+$")),
+    ("ssh config", MS.re.compile(r"/\.ssh/(?:known_hosts|config)$")),
+    (".env file", MS.re.compile(r"(?:^|/)\.env(?:\.[\w.-]+)?$")),
+    ("key or certificate", MS.re.compile(r"\.(?:pem|key|p12|pfx|keystore|jks)$")),
+    ("cloud credentials", MS.re.compile(r"/\.(?:aws|azure|kube|docker|config/gcloud)/")),
+    ("package or git credentials", MS.re.compile(r"/\.(?:npmrc|pypirc|netrc|pgpass|my\.cnf|git-credentials)$")),
+    ("Shushkit's own files", MS.re.compile(r"/\.shushkit/")),
+    ("keychain or browser data", MS.re.compile(r"/Library/(?:Keychains|Cookies|Application Support/(?:Google/Chrome|Firefox|BraveSoftware))")),
+]
+_CMD_KINDS = [(k, MS.re.compile(rf"^(?:{w})$")) for k, w in (
+    ("git", r"git|gh"), ("package manager", r"npm|npx|yarn|pnpm|pip3?|uv|brew|cargo|go|bundle|gem|poetry"),
+    ("network", r"curl|wget|ssh|scp|sftp|rsync|nc|ping|dig|http|xh"),
+    ("database", r"psql|mysql|sqlite3|redis-cli|mongosh|mongo|prisma|supabase"),
+    ("read files", r"cat|head|tail|less|more|sed|awk|jq|wc|bat|strings|xxd|base64"),
+    ("search or list", r"grep|egrep|rg|find|fd|ls|tree|ag|stat|du"),
+    ("run code", r"python[\d.]*|node|bun|deno|ruby|php|bash|sh|zsh|make|tsx|ts-node|pytest|java"),
+    ("delete or move", r"rm|mv|rmdir|unlink|cp"), ("containers", r"docker|podman|kubectl"),
+    ("edit files", r"echo|printf|tee|touch|mkdir|chmod|patch"))]
+_PATH = MS.re.compile(r"(?<![\w.~])(~(?=/)|/)(?:[\w.@+-]+/)*[\w.@+-]+")
+_HEREDOC_BODY = MS.re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2(?=\s|$)", MS.re.S)
+_LEADING = {"sudo", "env", "rtk", "command", "time", "nohup", "exec", "then", "do", "else", "if", "xargs", "{", "("}
+
+
+def _tool_family(e):
+    if str(e.get("conv", "")).startswith("mcp:"):
+        return str(e.get("model") or e["conv"])
+    if e.get("tool") == "codex" or MS.re.match(r"(?:gpt|o\d|codex)", str(e.get("model") or "")):
+        return "Codex"
+    return "Claude Code"
+
+
+def _dictionary():
+    try:
+        with open("/usr/share/dict/words", encoding="utf-8", errors="ignore") as f:
+            return {w.strip().lower() for w in f}
+    except OSError:
+        return set()
+
+
+def _shape(v, words):
+    parts = v.split()
+    if any(MS.re.search(r"[_\d]|[a-z][A-Z]", w) for w in parts):
+        return "identifier-like"
+    MS._load_names()
+    low = [MS._plain(w) for w in parts]
+    if any(x in MS._FIRST or x in MS._LAST for x in low):
+        return "names-list word"
+    if words and all(x in words for x in low):
+        return "dictionary word"
+    return "unknown"
+
+
+def _commands(text):
+    try:
+        args = json.loads(text)
+    except ValueError:
+        return []
+    cmd = args.get("command") if isinstance(args, dict) else None
+    if isinstance(cmd, list):
+        cmd = " ".join(str(x) for x in cmd)
+    if not isinstance(cmd, str):
+        return []
+    out = []
+    cmd = _HEREDOC_BODY.sub("", cmd)                     # a heredoc's lines are data, not commands
+    for seg in MS.re.split(r"&&|\|\||[;|\n]|\$\(|`", cmd):
+        words = [w for w in seg.strip().split() if not MS.re.match(r"^\w+=", w)]
+        while words and words[0] in _LEADING:
+            words = words[1:]
+        if not words:
+            continue
+        name = os.path.basename(words[0])
+        if not MS.re.fullmatch(r"[A-Za-z][\w.+-]*", name) or name in ("fi", "done", "esac", "}", "EOF"):
+            continue                                     # not a command: a closing word or a line of data
+        if name in ("bash", "sh", "zsh") and len(words) > 2 and words[1] in ("-c", "-lc"):
+            continue                                     # the real command is inside the quotes
+        out.append(next((k for k, rx in _CMD_KINDS if rx.match(name)), "other"))
+    return out
+
+
+def report_data(days=7, since=None, until=None):
+    """Everything the report shows, from the local logs, read only. Counts, tokens and kinds; no value."""
+    now = time.time()
+    start = since if since is not None else now - days * 86400
+    end = until if until is not None else now + 1
+    rows = sorted(_read_jsonl(SENT), key=lambda e: e.get("t") or 0)
+    inp = [e for e in rows if start <= (e.get("t") or 0) < end]
+    mapping = _real_map()
+    home = os.path.expanduser("~")
+    req = [e for e in inp if not str(e.get("conv", "")).startswith("mcp:")]
+    toks = {}
+    for e in inp:
+        for b in e.get("blocks", []):
+            for k in MS.TOKEN_RE.findall(b.get("text") or ""):
+                toks[k] = toks.get(k, 0) + 1
+    by_kind = {}
+    for k in toks:
+        kind = _kind(mapping.get(k, ""))
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    blocked = {}
+    for x in _read_jsonl(BLOCKED):
+        if start <= (x.get("t") or 0) < end:
+            blocked[x.get("kind") or "?"] = blocked.get(x.get("kind") or "?", 0) + 1
+    caught_all = _read_jsonl(CAUGHT)
+    caught = sum(1 for x in caught_all if start <= (x.get("t") or 0) < end)
+    totals = {"requests": len(req), "mcp_results": len(inp) - len(req),
+              "conversations": len({e.get("conv") for e in inp}), "values_masked": len(toks),
+              "masked_by_kind": by_kind, "blocked": blocked, "caught": caught}
+
+    # misses: values masked somewhere that also went in the clear (see docs: honest classes, not one number)
+    first_tok = {}
+    for e in rows:
+        for b in e.get("blocks", []):
+            for k in MS.TOKEN_RE.findall(b.get("text") or ""):
+                first_tok.setdefault(k, e.get("t") or 0)
+    seen_words = set()
+    for e in inp:
+        for b in e.get("blocks", []):
+            if b.get("role") != "assistant (tool call)":
+                seen_words.update(MS.re.findall(r"\w+", b.get("text") or ""))
+    words = _dictionary()
+    classes = {k: {"key": k, "count": 0, "tokens": [], "shapes": {}} for k in ("single", "multi", "neither")}
+    late = {"count": 0, "tokens": [], "shapes": {}}
+    for k, v in mapping.items():
+        if not isinstance(v, str) or len(v) < 5 or "\n" in v:
+            continue
+        head = MS.re.match(r"\w+", v)
+        if not head or head.group() not in seen_words:
+            continue
+        rx = MS.re.compile(r"(?<![\w@.])" + MS.re.escape(v) + r"(?![\w@])")
+        model, after, before = set(), 0, 0
+        for e in rows:                                   # all rows: the model may have written it earlier
+            conv = e.get("conv")
+            for b in e.get("blocks", []):
+                t = b.get("text") or ""
+                if v not in t or not rx.search(t):
+                    continue
+                if b.get("role") == "assistant (tool call)":
+                    model.add(conv)
+                elif conv not in model and start <= (e.get("t") or 0) < end:
+                    if k in first_tok and (e.get("t") or 0) >= first_tok[k]:
+                        after += 1
+                    else:
+                        before += 1
+        if not (after or before):
+            continue
+        shape = _shape(v, words)
+        if after:
+            lk, lk_old = MS.Learned({}), MS.Learned({})
+            lk._add(v)
+            lk_old._add(v, old=True)
+            c = classes["single" if not lk.idx else "multi" if not lk_old.idx else "neither"]
+        else:
+            c = late
+        c["count"] += 1
+        c["tokens"].append(k)
+        c["shapes"][shape] = c["shapes"].get(shape, 0) + 1
+    misses = {"classes": [classes["neither"], classes["single"], classes["multi"]], "late": late}
+
+    # what the AI saw of this computer, from the tool calls it made
+    calls, results = [], {}
+    for e in inp:
+        for b in e.get("blocks", []):
+            if b.get("role") == "assistant (tool call)":
+                calls.append((e, b))
+            elif b.get("id") and b.get("role") == "tool result":
+                results[b["id"]] = results.get(b["id"], False) or bool(b.get("error"))
+    folders, sensitive, commands = {}, {}, {}
+    outside = {"known": 0, "estimated": 0}
+    conv_home = {}
+    for e, b in calls:
+        for m in _PATH.finditer(b.get("text") or ""):
+            pth = m.group().replace("~", home, 1) if m.group().startswith("~") else m.group()
+            if pth.count("/") < 2:
+                continue
+            key = os.path.dirname(pth)
+            rel = "~/" + os.path.relpath(key, home) if key.startswith(home + "/") else key
+            rel = "/".join(rel.split("/")[:4])
+            conv_home.setdefault(e.get("conv"), {}).setdefault(rel, 0)
+            conv_home[e.get("conv")][rel] += 1
+    for e, b in calls:
+        t = b.get("text") or ""
+        for kind in _commands(t):
+            commands[kind] = commands.get(kind, 0) + 1
+        ch = {}
+        for r, n in conv_home.get(e.get("conv"), {}).items():
+            if r.startswith("~/"):
+                top = "/".join(r.split("/")[:4])         # ~/a/b/c: where the work happens
+                ch[top] = ch.get(top, 0) + n
+        guess = max(ch, key=ch.get) if ch else None
+        for m in _PATH.finditer(t):
+            pth = m.group().replace("~", home, 1) if m.group().startswith("~") else m.group()
+            if pth.count("/") < 2:
+                continue
+            key = os.path.dirname(pth)
+            rel = "~/" + os.path.relpath(key, home) if key.startswith(home + "/") else key
+            rel = "/".join(rel.split("/")[:4])
+            folders[rel] = folders.get(rel, 0) + 1
+            for name, rx in _SENSITIVE:
+                if rx.search(pth):
+                    sensitive[name] = sensitive.get(name, 0) + 1
+                    break
+            if not pth.startswith(home + "/"):
+                continue                                 # system and temporary folders: tools, not your files
+            if e.get("project"):
+                if not (pth + "/").startswith(e["project"].rstrip("/") + "/"):
+                    outside["known"] += 1
+            elif guess and not rel.startswith(guess):
+                outside["estimated"] += 1
+    with_id = [b for _, b in calls if b.get("id") and b["id"] in results]
+    computer = {"folders": dict(sorted(folders.items(), key=lambda kv: -kv[1])), "sensitive": sensitive,
+                "commands": dict(sorted(commands.items(), key=lambda kv: -kv[1])), "outside": outside,
+                "calls": len(calls), "calls_linked": len(with_id),
+                "reads_with_content": sum(1 for b in with_id if not results[b["id"]]),
+                "reads_failed": sum(1 for b in with_id if results[b["id"]])}
+
+    tool, project, session, convs = {}, {}, {}, {}
+    project_unknown = 0
+    for e in inp:
+        fam = _tool_family(e)
+        tool[fam] = tool.get(fam, 0) + 1
+        mcp = str(e.get("conv", "")).startswith("mcp:")
+        if e.get("project"):
+            project[e["project"]] = project.get(e["project"], 0) + 1
+        elif not mcp:
+            project_unknown += 1
+        if e.get("session"):
+            session[e["session"]] = session.get(e["session"], 0) + 1
+        c = convs.setdefault(e.get("conv"), {"requests": 0, "first": e.get("t"), "last": e.get("t"), "values": set(),
+                                             "tool": fam, "project": e.get("project")})
+        c["requests"] += 1
+        c["last"] = e.get("t")
+        c["project"] = c["project"] or e.get("project")
+        for b in e.get("blocks", []):
+            c["values"].update(MS.TOKEN_RE.findall(b.get("text") or ""))
+    for c in convs.values():
+        c["values"] = len(c["values"])
+    since_fields = next((e.get("t") for e in rows if "tool" in e or "project" in e or "session" in e), None)
+    cov = {"first": rows[0].get("t") if rows else None, "last": rows[-1].get("t") if rows else None,
+           "sent_bytes": os.path.getsize(SENT) if os.path.exists(SENT) else 0, "sent_limit": SENT_LIMIT,
+           "caught_first": min((x.get("t") or 0 for x in caught_all), default=None),
+           "fields_since": since_fields, "start": start, "end": min(end, now)}
+    return {"totals": totals, "misses": misses, "computer": computer, "coverage": cov,
+            "breakdowns": {"tool": tool, "project": project, "project_unknown": project_unknown,
+                           "session": session, "conversation": convs}}
+
+
+def _hide_values(rows, mapping):
+    """Folder names and other text taken from the logs: any value from the map in them is shown as its token,
+    as the AI saw it (a folder can be named after a customer)."""
+    idx = {}
+    for k, v in mapping.items():
+        if isinstance(v, str) and len(v) >= 3:
+            m = MS.re.match(r"\w+", v)
+            if m:
+                idx.setdefault(m.group(), []).append((v, k))
+    for b in idx.values():
+        b.sort(key=lambda x: -len(x[0]))
+
+    def one(t):
+        if not isinstance(t, str):
+            return t
+        out, pos = [], 0
+        for m in MS.re.finditer(r"\w+", t):
+            if m.start() < pos:
+                continue
+            for v, k in idx.get(m.group(), ()):
+                e = m.start() + len(v)
+                if t.startswith(v, m.start()) and not (e < len(t) and t[e].isalnum()) and not (
+                        m.start() and t[m.start() - 1].isalnum()):
+                    out += [t[pos:m.start()], k]
+                    pos = e
+                    break
+        return "".join(out) + t[pos:]
+    return [[one(c) for c in r] for r in rows]
+
+
+def _day(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "—"
+
+
+def report_html(days=7, since=None, until=None):
+    import html as H
+    R = report_data(days, since, until)
+    tot, mi, co, cov, br = R["totals"], R["misses"], R["computer"], R["coverage"], R["breakdowns"]
+    esc = lambda x: H.escape(str(x))
+    mapping = _real_map()
+    hide = lambda rows: _hide_values(rows, mapping)
+
+    def table(head, rows, empty="None."):
+        if not rows:
+            return f"<p class='n'>{esc(empty)}</p>"
+        return ("<table><tr>" + "".join(f"<th>{esc(h)}</th>" for h in head) + "</tr>" +
+                "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>" for r in rows) + "</table>")
+
+    def shapes(d):
+        return ", ".join(f"{v} {k}" for k, v in sorted(d.items(), key=lambda kv: -kv[1])) or "—"
+    label = {"neither": "Explained by neither rule: these should have been masked (the real alarm)",
+             "single": "A single word: by design a one-word value isn't masked elsewhere (\"admin\" must not spread)",
+             "multi": "Several words, loaded at start: by design they spread only until the gateway restarts, unless they look like a person"}
+    alarm = next(c for c in mi["classes"] if c["key"] == "neither")
+    parts = [
+        f"<p class='n'>Period: {esc(_day(cov['start']))} to {esc(_day(cov['end']))}. Made from the logs in ~/.shushkit on this "
+        "computer, read only; nothing was sent anywhere. Tokens, kinds and counts only: to see the real value behind a "
+        "token, use <code>shushkit show</code>.</p>",
+        "<h2>What this can cover</h2><p>",
+        f"The log of what was sent (sent.jsonl) starts at <b>{esc(_day(cov['first']))}</b>. It is trimmed: when it passes "
+        f"{cov['sent_limit'] >> 20} MB the older half is dropped (now {cov['sent_bytes'] >> 10} KB), so a period that starts "
+        "earlier only covers what is left. The last-check log (caught.jsonl) is trimmed the same way at "
+        f"{CAUGHT_LIMIT >> 20} MB; it starts at {esc(_day(cov['caught_first']))}. Blocked reads (blocked.jsonl) are not trimmed. "
+        "Repeated identical messages are logged once per conversation, and apps whose own traffic doesn't pass the gateway "
+        "(Cursor's or Claude Desktop's chat; only their MCP servers, if protected) aren't in it at all.</p>",
+        "<h2>Totals</h2>",
+        table(["", "count"], [["requests to the AI (Claude Code, Codex)", tot["requests"]],
+                              ["MCP results (other apps' servers)", tot["mcp_results"]],
+                              ["conversations (an MCP server counts as one)", tot["conversations"]],
+                              ["distinct values masked", tot["values_masked"]],
+                              ["values caught by the last check", tot["caught"]]]),
+        "<p class='n'>Exact counts from the logs.</p>",
+        table(["kind of value masked", "distinct values"], sorted(tot["masked_by_kind"].items(), key=lambda kv: -kv[1]),
+              "Nothing was masked in this period."),
+        table(["read blocked", "times"], sorted(tot["blocked"].items(), key=lambda kv: -kv[1]), "No reads were blocked."),
+        "<h2>Misses: values masked somewhere that also went in the clear</h2>",
+        f"<div class='sum'><div class='big'>{alarm['count']} value(s) explained by neither rule</div>"
+        "That is the number to watch. The others below are what the masking rules do by design, or values it learned later.</div>",
+        table(["class", "values", "what they look like"],
+              [[label[c["key"]], c["count"], shapes(c["shapes"])] for c in mi["classes"]] +
+              [["learned late: in the clear before it was first masked", mi["late"]["count"], shapes(mi["late"]["shapes"])]]),
+        "<p class='n'>How it is counted: each value of 5 or more characters in your map, found as a whole word in a block "
+        "sent in this period, skipping conversations where the AI wrote it first (its own words). <b>Exact</b>: that the "
+        "value appeared, and in which class. <b>Estimate</b>: whether it is personal data at all. "
+        "\"Identifier-like\" and \"dictionary word\" are usually code or ordinary words that were masked by mistake, "
+        "not leaks; \"names-list word\" and \"unknown\" may be personal data.</p>",
+        (f"<p>Tokens explained by neither rule (look them up with <code>shushkit show</code>): "
+         f"{esc(', '.join(alarm['tokens'][:50]))}</p>" if alarm["tokens"] else ""),
+        "<h2>What the AI saw of this computer</h2>",
+        f"<p class='n'>From the text of {co['calls']} tool call(s) the AI made. A path in a tool call means it was "
+        f"mentioned; for {co['calls_linked']} call(s) recorded with their result: {co['reads_with_content']} returned content, "
+        f"{co['reads_failed']} failed. Older entries don't record results, so for them only the mention is known.</p>",
+        table(["sensitive place", "mentions"], sorted(co["sensitive"].items(), key=lambda kv: -kv[1]), "No sensitive paths."),
+        table(["outside the working folder", "mentions"],
+              [["exact (working folder recorded)", co["outside"]["known"]],
+               ["estimate (older entries: the conversation's most used folder)", co["outside"]["estimated"]]]),
+        table(["folder", "mentions"], hide(list(co["folders"].items())[:40])),
+        table(["kind of command", "times"], list(co["commands"].items()), "No shell commands."),
+        "<h2>By tool</h2>",
+        table(["tool", "requests"], sorted(br["tool"].items(), key=lambda kv: -kv[1])),
+        "<h2>By project</h2>",
+        table(["working folder", "requests"], hide(sorted(br["project"].items(), key=lambda kv: -kv[1]))),
+        f"<p class='n'>{br['project_unknown']} request(s) don't say their working folder: the gateway records it "
+        f"from {esc(_day(cov['fields_since'])) if cov['fields_since'] else 'its next update'} on.</p>",
+        "<h2>By session</h2>",
+        table(["Claude Code / Codex session", "requests"], sorted(br["session"].items(), key=lambda kv: -kv[1])[:40],
+              "Sessions are recorded from the gateway's next update on."),
+        "<h2>By conversation</h2>",
+        table(["conversation", "tool", "working folder", "requests", "values masked", "first", "last"],
+              hide([[k, c["tool"], c["project"] or "—", c["requests"], c["values"], _day(c["first"]), _day(c["last"])]
+                    for k, c in sorted(br["conversation"].items(), key=lambda kv: -(kv[1]["last"] or 0))][:100])),
+    ]
+    page = f"""<!doctype html><meta charset="utf-8"><title>Shushkit report</title>
+<style>body{{font:14px -apple-system,system-ui,sans-serif;margin:24px;color:#222;max-width:1100px}}h1{{font-size:20px}}
+h2{{font-size:15px;margin-top:28px;border-top:1px solid #ddd;padding-top:12px}}.sum{{font-size:15px;line-height:1.7}}
+.big{{font-size:22px;font-weight:600}}table{{border-collapse:collapse;margin:8px 0 14px}}td,th{{padding:3px 14px 3px 0;
+text-align:left;vertical-align:top}}th{{color:#777;font-weight:500}}.n{{color:#666}}code{{background:#f0f0f0;padding:0 3px}}
+@media(prefers-color-scheme:dark){{body{{background:#1b1b1b;color:#ddd}}code{{background:#333}}}}</style>
+<h1>Shushkit report</h1>{"".join(parts)}"""
+    fd = os.open(SUMMARY, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(page)
+    os.chmod(SUMMARY, 0o600)
+    return SUMMARY
+
+
+def report_text(days=7, since=None, until=None):
+    R = report_data(days, since, until)
+    t, m, co, cov = R["totals"], R["misses"], R["computer"], R["coverage"]
+    cls = {c["key"]: c["count"] for c in m["classes"]}
+    print(f"period: {_day(cov['start'])} to {_day(cov['end'])}  (log starts {_day(cov['first'])})")
+    print(f"requests: {t['requests']}  MCP results: {t['mcp_results']}  conversations: {t['conversations']}")
+    print(f"values masked: {t['values_masked']}  caught by the last check: {t['caught']}  blocked reads: {sum(t['blocked'].values())}")
+    print(f"misses: {cls['neither']} explained by neither rule, {cls['single']} single words (by design), "
+          f"{cls['multi']} multi-word after a restart (by design), {m['late']['count']} learned late")
+    print(f"tool calls: {co['calls']}  sensitive paths: {sum(co['sensitive'].values())}  "
+          f"outside the working folder: {co['outside']['known']} exact, {co['outside']['estimated']} estimated")
+    print("`shushkit report --html` opens the full report.")
+
+
 def check_html(path):
     data = open(path, encoding="utf-8", errors="replace").read()
     cfg = _global_config()
@@ -2237,6 +2678,21 @@ def main():
             print("Opened the report in the browser." if _open(show_html(n or 20)) else f"Report written to {REPORT}")
         else:
             show(n or 3)
+    elif cmd == "report":
+        def _opt(flag):
+            return rest[rest.index(flag) + 1] if flag in rest and rest.index(flag) + 1 < len(rest) else None
+        days = int(_opt("--days")) if (_opt("--days") or "").isdigit() else 7
+        day = lambda s: time.mktime(time.strptime(s, "%Y-%m-%d")) if s else None
+        try:
+            since, until = day(_opt("--since")), day(_opt("--until"))
+        except ValueError:
+            sys.exit("dates are YYYY-MM-DD")
+        until = until + 86400 if until else None
+        if "--html" in rest:
+            path = report_html(days, since, until)
+            print("Opened the report in the browser." if _open(path) else f"Report written to {path}")
+        else:
+            report_text(days, since, until)
     elif cmd == "check":
         files = [x for x in rest if x != "--html"]
         if not files:

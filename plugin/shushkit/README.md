@@ -38,6 +38,7 @@ Check it with `/shushkit:test`. Turn it off with `/shushkit:off`.
 |---|---|
 | `/shushkit:test` | made-up personal data goes to Claude; PASS if it never arrives |
 | `/shushkit:show` | what the AI received, beside the real values (opens in your browser) |
+| `/shushkit:report` | one page over many sessions: what was masked, what may have been missed, what the AI saw of this computer (`--days N`) |
 | `/shushkit:check <file>` | what the AI would see of a file, before you use it |
 | `/shushkit:status` | is it on, is this session protected |
 | `/shushkit:images on` / `off` | let screenshots and PDFs through (their text isn't masked), or not |

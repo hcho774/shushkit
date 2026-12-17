@@ -46,6 +46,7 @@ things, for example a name it doesn't know in plain prose. `/shushkit:show` show
 |---|---|
 | `/shushkit:test` | sends made-up personal data; PASS if it was masked |
 | `/shushkit:show` | what the AI received, beside the real values (opens in your browser) |
+| `/shushkit:report` | one page over many sessions: what was masked, what may have been missed, what the AI saw of this computer (`--days N`) |
 | `/shushkit:check <file>` | what the AI would see of a file, before you use it |
 | `/shushkit:status` | is it on, is this session protected |
 | `/shushkit:images on` / `off` | let screenshots and PDFs through (their text isn't masked), or not |
