@@ -249,6 +249,39 @@ def _substitute(cmd, cwd, sec):
     return _SUBST.sub(printed, out)
 
 
+# in a script file, a path counts only where it is handed to a read: a test or a scanner names paths as text
+_READ_CALL = re.compile(r"\b(?:open|io\.open|codecs\.open|readFileSync|readFile|createReadStream|File\.read|IO\.read|"
+                        r"file_get_contents|fopen)\s*\(|\bPath\s*\(")
+_WRITE_MODE = re.compile(r"""^\s*["'][wax]""")
+
+
+def _read_args(text):
+    """The text of the arguments of every read call in a script, write modes left out."""
+    out = []
+    for m in _READ_CALL.finditer(text):
+        line = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+        if len(re.findall(r'(?<!\\)"', line)) % 2 or len(re.findall(r"(?<!\\)'", line)) % 2:
+            continue                             # inside a string: a command written down as text
+        depth, i, end = 1, m.end(), min(len(text), m.end() + 300)
+        while i < end and depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        args = text[m.end():i - 1]
+        tail = text[i:i + 30]
+        if m.group().startswith("Path") and not re.match(r"\s*\.(?:read|open)", tail):
+            continue                             # Path("x") that isn't read here
+        parts = [a for a in re.split(r",(?![^()]*\))", args)]
+        if any(_WRITE_MODE.match(a) or re.match(r"\s*mode\s*=\s*[\"'][wax]", a) for a in parts[1:]):
+            continue
+        def joined(j):                           # os.path.join(home, ".x", "key") -> "x/.x/key"
+            pieces = [x.strip() for x in re.split(r",(?![^()]*\))", j.group(1))]
+            lit = [re.fullmatch(r"""["']([^"']*)["']""", x) for x in pieces]
+            path = "/".join(l.group(1) if l else "x" for l in lit)
+            return '"' + path + '"'
+        out.append(re.sub(r"(?:os\.)?path\.join\(((?:[^()]|\([^()]*\))*)\)", joined, args))
+    return "\n".join(out)
+
+
 def _script_of(name, args, cwd):
     """A script file this command runs, if it is in the workspace and can be read now: (path, is_shell)."""
     cand = None
@@ -402,7 +435,7 @@ def _segment(seg, cwd, sec, depth):
     if script:                                   # bash read.sh: what the script itself reads
         path, text, shell = script
         here = os.path.dirname(path)
-        hit = _secret_in_command(text, here, sec, depth + 1) if shell else _secret_in_code(text, here, sec)
+        hit = _secret_in_command(text, here, sec, depth + 1) if shell else _secret_in_code(_read_args(text), here, sec)
         if hit:
             return hit
     if _CODE_RUNNERS.match(name):

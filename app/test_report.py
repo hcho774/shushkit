@@ -167,6 +167,7 @@ for word in ("exact", "estimate", "trimmed", "Claude Code", "Codex", "MCP", "lea
 out = subprocess.run([sys.executable, os.path.join(HERE, "shushkit-gateway.py"), "report"], capture_output=True, text=True,
                      env=dict(os.environ, HOME=home), timeout=120)
 check("text summary from the CLI", out.returncode == 0 and "requests" in out.stdout, out.stdout + out.stderr)
+check("text summary says where the summary and the full records start", "summary from" in out.stdout and "full records from" in out.stdout)
 check("…with no real value", not [k for k, v in V.items() if v in out.stdout])
 
 # the summary log keeps counts after sent.jsonl is trimmed

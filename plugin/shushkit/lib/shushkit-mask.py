@@ -778,10 +778,11 @@ _CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
 
 class State:
     """What the masker remembers from one line to the next: an open table, a key waiting for its value."""
-    __slots__ = ("pending", "delim", "cols", "md", "code", "envrun")
+    __slots__ = ("pending", "delim", "cols", "md", "code", "envrun", "held")
 
     def __init__(self):
         self.pending, self.delim, self.cols, self.md, self.code, self.envrun = "", "", None, False, False, 0
+        self.held = []
 
 
 def _cells(text, d):
@@ -1547,21 +1548,60 @@ def _scrub(path, mapping, rev, mask_res, keep_res, use_ner, in_place, mp, revers
 _PROMPT = re.compile(rb"[:?>\])] ?$")
 
 
+def _stream(line, st, mask):
+    """Lines to write for one line of a stream. Up to two NAME=value lines are held back until it is clear
+    whether a printed environment follows (then they are masked as one) or not (then as usual)."""
+    e = _ENV_LINE.match(line)
+    env = bool(e and e.group(2).upper() == e.group(2)) and not line.startswith(("declare -", "typeset -"))
+    if env and st.envrun is not None and st.envrun < 2:
+        st.held.append(line)
+        st.envrun += 1
+        return []
+    out = []
+    if st.held:
+        held, st.held = st.held, []
+        st.envrun = 3 if env else -100            # held lines: part of the environment, or ordinary lines
+        out += [mask(h, st) for h in held]
+        st.envrun = 2 if env else 0
+    return out + [mask(line, st)]
+
+
+def _flush(st, mask):
+    """The stream paused or ended: held lines go out as ordinary lines."""
+    if not st.held:
+        return []
+    held, st.held = st.held, []
+    st.envrun = -100
+    out = [mask(h, st) for h in held]
+    st.envrun = 0
+    return out
+
+
 def _pump(src, out, mask, done, left):
     """Mask one output stream of a running program, line by line. A prompt waiting for an answer is shown
     although its line isn't finished. Ends at end of file, or when the program has exited and the stream
     has gone quiet (a child it left behind still holds it); then `left` gets what is needed to go on."""
     fd, buf, st = src.fileno(), left.get(src, (b"", State()))[0], left.pop(src, (b"", State()))[1]
 
+    def write(lines, nl=True):
+        for i, text in enumerate(lines):
+            last = i == len(lines) - 1
+            out.write(text.encode("utf-8", "surrogateescape") + (b"\n" if nl or not last else b""))
+        out.flush()
+
     def emit(raw):
         nl = raw.endswith(b"\n")
-        text = mask((raw[:-1] if nl else raw).decode("utf-8", "surrogateescape"), st)
-        out.write(text.encode("utf-8", "surrogateescape") + (b"\n" if nl else b""))
-        out.flush()
+        text = (raw[:-1] if nl else raw).decode("utf-8", "surrogateescape")
+        if nl:
+            write(_stream(text, st, mask))
+        else:                                     # an unfinished line (a prompt, the end): nothing held back
+            write(_flush(st, mask) + [mask(text, st)], nl=False)
 
     try:
         while True:
             if not select.select([fd], [], [], 0.3)[0]:
+                if st.held:
+                    write(_flush(st, mask))          # quiet for a moment: let held lines out
                 if done.is_set():
                     left[src] = (buf, st)
                     return
@@ -1577,6 +1617,7 @@ def _pump(src, out, mask, done, left):
                 emit(ln + b"\n")
         if buf:
             emit(buf)
+        write(_flush(st, mask))
     except (BrokenPipeError, ValueError):
         src.close()                                   # our reader left (… | head): the program finds out, as it would directly
 
@@ -1704,8 +1745,17 @@ def main():
     try:
         for line in _lines():
             had_nl = line.endswith("\n")
-            sys.stdout.write(mask(line[:-1] if had_nl else line, st) + ("\n" if had_nl else ""))
+            if had_nl:
+                for o in _stream(line[:-1], st, mask):
+                    sys.stdout.write(o + "\n")
+            else:
+                for o in _flush(st, mask):
+                    sys.stdout.write(o + "\n")
+                sys.stdout.write(mask(line, st))
             sys.stdout.flush()
+        for o in _flush(st, mask):
+            sys.stdout.write(o + "\n")
+        sys.stdout.flush()
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     finally:

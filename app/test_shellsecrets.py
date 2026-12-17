@@ -73,6 +73,15 @@ for c in ("f=~/.zsh_history; cat $f", "F=$HOME/.zsh_history && tail -n 3 \"$F\""
           "for f in ~/.zsh_history; do cat $f; done", "cat $(echo ~/.zsh_history)", "tail `printf ~/.zsh_history`",
           "D=~; cat $D/.zsh_history", "bash read.sh", "sh ./read.sh", "./read.sh", "python3 dump.py", "source read.sh"):
     check(f"indirect `{c}` denied", bash_in(c, W))
+# a script that only names such a path (a test, a scanner) is not reading it
+open(os.path.join(W, "t_paths.py"), "w").write("HIST = ['~/.zsh_history]\nopen('" + os.path.join(W, "fake") + "', 'w').write('x')\n"
+                                              "print(len(HIST))\n")
+check("a script that only names the path runs", not bash_in("python3 t_paths.py", W))
+open(os.path.join(W, "t_join.py"), "w").write("import os\nprint(open(os.path.join(os.path.expanduser('~'), '.shushkit', 'gateway.log')).read())\n"
+                                             "print(\"python3 -c 'print(open(\\\".env\\\").read())'\")\n")
+check("a script reading a harmless file in the same folder runs", not bash_in("python3 t_join.py", W))
+open(os.path.join(W, "t_map.py"), "w").write("import os\nprint(open(os.path.join(os.path.expanduser('~'), '.shushkit', 'stream-map.json')).read())\n")
+check("a script reading the token map through path.join is denied", bash_in("python3 t_map.py", W))
 for c in ("F=notes.md; cat $F", "X=$(git rev-parse HEAD) && echo $X", "bash build.sh", "python3 app.py", "./build.sh",
           "for f in *.md; do wc -l $f; done", "N=3; tail -n $N notes.md", "cat $(ls *.md)"):
     check(f"normal `{c}` allowed", not bash_in(c, W))
@@ -122,11 +131,15 @@ for name, text in forms.items():
 for name, text in forms.items():
     out = subprocess.run([sys.executable, ENGINE, "--map", os.path.join(home, "s.json")], input=(text + "\n").encode(),
                          capture_output=True, env=dict(os.environ, HOME=home), timeout=60).stdout.decode()
-    lines = text.splitlines()
-    first_two = "\n".join(lines[:2])
-    left = [k for k, v in SECRETS.items() if v in out and v not in first_two]
-    check(f"stream {name}: values masked (after the first two lines)", not left, left)
+    left = [k for k, v in SECRETS.items() if v in out]
+    check(f"stream {name}: every value masked, the first two lines too", not left, left)
+    check(f"stream {name}: same number of lines, in order", len(out.splitlines()) == len(text.splitlines()))
     check(f"stream {name}: harmless settings readable", not [k for k, v in KEEP.items() if v not in out])
+
+for text in ("A_X=1\nB_Y=two\nhello there\n", "MODE=fast\n"):
+    out = subprocess.run([sys.executable, ENGINE, "--map", os.path.join(home, "s.json")], input=text.encode(),
+                         capture_output=True, env=dict(os.environ, HOME=home), timeout=60).stdout.decode()
+    check(f"stream: short assignments come out as they were, in order: {text.splitlines()[0]}", out == text, out)
 
 # a couple of assignments in code or a Makefile are not a printed environment
 for text in ("CC=gcc\nCFLAGS=-O2 -Wall\n", "MAX_RETRIES=5\nTIMEOUT_MS=3000\nMODE=fast\n"):

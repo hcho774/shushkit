@@ -1198,7 +1198,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 27
+GENERATION = 28
 
 
 def _keep(st):
@@ -2370,7 +2370,8 @@ def report_text(days=7, since=None, until=None):
     R = report_data(days, since, until)
     t, m, co, cov = R["totals"], R["misses"], R["computer"], R["coverage"]
     cls = {c["key"]: c["count"] for c in m["classes"]}
-    print(f"period: {_day(cov['start'])} to {_day(cov['end'])}  (log starts {_day(cov['first'])})")
+    print(f"period: {_day(cov['start'])} to {_day(cov['end'])}  (summary from {_day(cov['first'])}, "
+          f"full records from {_day(cov['sent_first'])})")
     print(f"requests: {t['requests']}  MCP results: {t['mcp_results']}  conversations: {t['conversations']}")
     print(f"values masked: {t['values_masked']}  caught by the last check: {t['caught']}  blocked reads: {sum(t['blocked'].values())}")
     print(f"misses: {cls['neither']} explained by neither rule, {cls['single']} single words (by design), "
