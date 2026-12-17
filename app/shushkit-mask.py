@@ -943,15 +943,17 @@ class Learned:
         # values already in `rev` came from earlier runs, maybe of an older version that masked a phrase
         # by mistake ("Window Cleaning"): they spread only if this version still sees a person in them
         self.rev, self.n, self.idx, self.tails = rev, 0, {}, set()
+        self.script = False                       # a learned value in a script with particles
         self.old = 0 if id(rev) in _CURRENT else len(rev)
 
     def _add(self, v, old=False):
         digits = "".join(c for c in v if c.isdigit())
-        if len(v) < 5 or not (" " in v or "@" in v or len(digits) >= 7):
+        whole = _script_name(v)                   # a full name in a script without spaces is one word
+        if not whole and (len(v) < 5 or not (" " in v or "@" in v or len(digits) >= 7)):
             return                                # "admin" learned from user=admin must not spread
         if len(v) > 200 or _PLAIN_DATE.match(v):
             return
-        if old and "@" not in v and len(digits) < 7 and (0, len(v)) not in _name_spans(v):
+        if old and not whole and "@" not in v and len(digits) < 7 and (0, len(v)) not in _name_spans(v):
             return
         if len(digits) >= 7:
             self.tails.add(digits[-4:])           # "ending in 0137" names the same phone or card
@@ -976,10 +978,13 @@ class Learned:
                         self._index(w)
 
     def _index(self, v):
-        m = re.match(r"\w+|\W", v)
-        bucket = self.idx.setdefault(m.group(), [])
-        if v not in bucket:
-            bucket.append(v)
+        # composed and decomposed Unicode (macOS file names are decomposed) are the same value
+        for form in dict.fromkeys((v, unicodedata.normalize("NFC", v), unicodedata.normalize("NFD", v))):
+            m = re.match(r"\w+|\W", form)
+            bucket = self.idx.setdefault(m.group(), [])
+            if form not in bucket:
+                bucket.append(form)
+                self.script = self.script or not m.group().isascii()
 
     def spans(self, text):
         if len(self.rev) != self.n:
@@ -989,15 +994,51 @@ class Learned:
         out = []
         if self.idx:
             for m in re.finditer(r"\w+|\W", text):
-                for v in self.idx.get(m.group(), ()):
+                w = m.group()
+                for v in (x for key in (_stems(w) if self.script else (w,)) for x in self.idx.get(key, ())):
                     e = m.start() + len(v)
                     if text.startswith(v, m.start()) and not (
                             v[-1].isalnum() and e < len(text) and text[e].isalnum()
-                            and text[e].isascii() == v[-1].isascii()):
+                            and text[e].isascii() == v[-1].isascii() and not _particle_at(text, e)):
                         out.append((m.start(), e))
         if self.tails:
             out += [m.span(1) for m in _TAIL.finditer(text) if m.group(1) in self.tails]
         return out
+
+
+def _script_name(v):
+    """A whole name in a language written without spaces between words: a surname from its language pack
+    followed by a given name of the usual length."""
+    for p in LANGS:
+        sur, nv = p.get("surnames"), p.get("name_value")
+        if not (sur and nv) or v in (p.get("not_names") or ()):
+            continue
+        if not re.fullmatch(nv, v):
+            continue
+        lo, hi = (p.get("given") or [1, 2])[:2]
+        if any(v.startswith(s) and max(lo, 1) <= len(v) - len(s) <= hi for s in sur):
+            return True
+    return False
+
+
+# grammatical particles written right after a word (language packs, "particles"), composed and decomposed
+_PARTICLES = tuple(sorted({f for p in LANGS for x in p.get("particles") or []
+                           for f in (unicodedata.normalize("NFC", x), unicodedata.normalize("NFD", x))},
+                          key=len, reverse=True))
+
+
+def _stems(word):
+    """A word, and the same word without up to two particles written onto its end (name+particle)."""
+    out = [word]
+    if _PARTICLES and not word.isascii():
+        for _ in range(2):
+            nxt = [w[:-len(p)] for w in out for p in _PARTICLES if w.endswith(p) and len(w) > len(p)]
+            out += [w for w in nxt if w not in out]
+    return out
+
+
+def _particle_at(text, i):
+    return bool(_PARTICLES) and text.startswith(_PARTICLES, i)
 
 
 _TAIL = re.compile(r"(?i)(?:ending(?: in| with)?|ends? (?:in|with)|last (?:4|four)(?: digits)?(?: (?:are|is|of))?" +
@@ -1255,10 +1296,46 @@ def _auto_json(node, edits, t, mapping, rev, mask_res, keep_res):
                         scan(val, x[2], x[3])
 
 
+# ───────────────────────── a printed environment ─────────────────────────
+# env, printenv, export -p, declare -x, set: every value is masked except settings that say nothing about
+# anyone (a variable's name doesn't tell whether its value is a secret: MY_SERVICE_AUTH, a webhook URL)
+_ENV_LINE = re.compile(r"^((?:declare -[\w-]+ |typeset -[\w-]+ |export )?([A-Za-z_]\w*)=)(['\"]?)(.*?)\3$")
+_ENV_PLAIN = re.compile(
+    r"^(?:PATH|MANPATH|INFOPATH|TERM|TERM_PROGRAM|TERM_PROGRAM_VERSION|TERM_SESSION_ID|COLORTERM|SHELL|SHLVL|LANG|"
+    r"LANGUAGE|LC_\w+|TZ|EDITOR|VISUAL|PAGER|LESS|TMPDIR|NODE_ENV|RAILS_ENV|APP_ENV|RACK_ENV|FLASK_ENV|CI|DEBUG|"
+    r"NO_COLOR|FORCE_COLOR|CLICOLOR|LSCOLORS|LS_COLORS|PYTHONUNBUFFERED|PYTHONDONTWRITEBYTECODE|COMMAND_MODE|"
+    r"XPC_FLAGS|XPC_SERVICE_NAME|__CF_USER_TEXT_ENCODING|HOMEBREW_PREFIX|HOMEBREW_CELLAR|HOMEBREW_REPOSITORY|"
+    r"SSH_AUTH_SOCK|MallocNanoZone|_)$")
+_ENV_HARMLESS = re.compile(r"^(?:|\d{1,6}|true|false|yes|no|on|off|0x[0-9a-f]{1,4})$", re.I)
+
+
+def _mask_env(t, mapping, rev, mask_res, keep_res):
+    """A printed environment, or None if the text isn't one."""
+    lines = t.split("\n")
+    hits = [_ENV_LINE.match(ln) for ln in lines]
+    named = [m for m in hits if m and m.group(2).upper() == m.group(2)]
+    body = [ln for ln in lines if ln.strip()]
+    if len(named) < 5 or len(named) < 0.6 * len(body):
+        return None
+    out = []
+    for ln, m in zip(lines, hits):
+        if not m:
+            out.append(mask_text(ln, mapping, rev, mask_res, keep_res) if ln.strip() else ln)
+        elif _ENV_PLAIN.match(m.group(2)) or _ENV_HARMLESS.match(m.group(4)) or TOKEN_RE.fullmatch(m.group(4)):
+            out.append(ln)
+        else:
+            out.append(m.group(1) + m.group(3) + _tok(m.group(4), mapping, rev) + m.group(3))
+    return "\n".join(out)
+
+
 def mask_auto(t, mapping, rev, mask_res=(), keep_res=(), use_ner=False):
     """Text of unknown origin. Whole-document JSON is judged object by object, and only the strings that
     need it change: the agent may have to edit this very text. File listings ("12<tab>line") anywhere in
     the text are masked as the file they show."""
+    if t.count("\n") >= 4 and "=" in t:
+        env = _mask_env(t, mapping, rev, mask_res, keep_res)
+        if env is not None:
+            return env
     s = t.strip()
     if s and s[0] in "[{" and len(s) < 20_000_000:
         try:

@@ -198,6 +198,7 @@ class Masker:
         self.rev = MS.current({self.mapping[t]: t for (t,) in self.db.execute("select tok from known") if t in self.mapping})
         self.db.commit()
         self.hot = {}
+        self.fresh = {}                                  # memo key -> how many values were known when checked
 
     # one piece of text -> always the same masked text
     def _k(self, kind, text):
@@ -233,6 +234,17 @@ class Masker:
                                     [(v, self.salt) for v in list(self.rev.values())[known:]])
             # unchanged text is remembered as a marker: the memo never holds raw text
             self._put(k, "\0same" if got == t else got)
+        elif self.fresh.get(k) != len(self.every):
+            # remembered from before values learned since then: Claude Code sends the whole conversation
+            # again every turn, so an old text must not go out with a value we now know in the clear
+            base = t if got == "\0same" else got
+            again, n = self._last_check(base)
+            if n:
+                got = again
+                self._put(k, got)
+        if len(self.fresh) > 50000:
+            self.fresh.clear()
+        self.fresh[k] = len(self.every)
         return t if got == "\0same" else got
 
     def _last_check(self, t):

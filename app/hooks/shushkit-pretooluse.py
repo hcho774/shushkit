@@ -86,6 +86,9 @@ _SECRET = re.compile(
     r"|(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$"
     r"|(?:^|/)\.(?:npmrc|pypirc|netrc|pgpass|my\.cnf)$"
     r"|(?:^|/)\.aws/credentials$"
+    # shell and console history: every command ever typed, passwords and tokens included
+    r"|(?:^|/)\.(?:zsh_|bash_|sh_|ksh_|z|psql_|mysql_|python_|node_repl_|sqlite_|rediscli_|irb_|mongosh_|dbshell_)?history$"
+    r"|(?:^|/)fish_history$|(?:^|/)\.zsh_sessions/."
     r"|(?:^|/)\.ssh/(?!known_hosts|config$)"           # ~/.ssh/* except known_hosts/config
     r"|(?:^|/)\.(?:shushkit|airlock)(?:/?$|/(?:key|stream-map\.json))",   # what turns tokens back into people
     re.IGNORECASE,
@@ -196,6 +199,8 @@ _PATHISH = re.compile(r"[~\w./*?\[\]{},-]*[./][\w./*?\[\]{},-]+|[\w-]+")
 
 def _expand(word, cwd):
     """The paths a shell word may stand for: ~ and $HOME, {a,b}, globs, and cwd-relative names."""
+    if re.fullmatch(r"\$\{?HISTFILE\}?", word):     # the shell's history file, whatever it is called
+        return [os.path.join(os.path.expanduser("~"), ".zsh_history")]
     w = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", os.path.expanduser("~"), word)
     if not re.search(r"[./*?\[{]", w) and not os.path.exists(os.path.join(cwd, w)):
         return []                                # `kubectl get secrets`: a word, not a file

@@ -74,9 +74,29 @@
    [
     "5678"
    ]
+  ],
+  [
+   "learned name, later before a particle",
+   "고객명: 김여울\n어제 김여울가 다시 연락함",
+   [
+    "김여울"
+   ]
+  ],
+  [
+   "learned name, later in decomposed form (macOS file names)",
+   "고객명: 김여울\n김여울 보고서.pdf",
+   [
+    "김여울"
+   ]
   ]
  ],
  "keep": [
   "이용 고객 수: 12명, 주문 상태: 완료"
+ ],
+ "spread_keep": [
+  [
+   "고객명: 김여울\n김치찌개 레시피, 이번주 보고서",
+   "김치찌개 레시피, 이번주 보고서"
+  ]
  ]
 }
