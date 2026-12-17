@@ -25,6 +25,10 @@ Open a new session, then one more: the first turns protection on for the session
 PASS means the made-up personal data in a test request was masked before it was sent.
 `/shushkit:off` turns it off.
 
+On macOS, Shushkit adds a background service (`~/Library/LaunchAgents/dev.shushkit.gateway.plist`) that
+keeps the gateway running, restarts it if it stops, and moves it to a new version without dropping
+requests. `shushkit stop` removes the service.
+
 You can also protect Codex with `/shushkit:codex on`, and your other AI apps' MCP servers (Slack, databases,
 drives) with `/shushkit:mcp protect`.
 

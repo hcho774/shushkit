@@ -770,8 +770,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     masker = upstream = tls = None
     started = time.time()
-    requests = active = 0
+    requests = active = busy = 0
     gate = threading.Lock()
+
+    def handle_one_request(self):
+        """Counted from the first byte of a request to the last byte of its reply, so a gateway that is
+        stepping down exits only when nothing is half answered (an idle kept-alive connection isn't)."""
+        self.raw_requestline = self.rfile.readline(65537)
+        if not self.raw_requestline:
+            self.close_connection = True
+            return
+        with Handler.gate:
+            Handler.busy += 1
+        try:
+            self._one()
+        finally:
+            with Handler.gate:
+                Handler.busy -= 1
+
+    def _one(self):
+        if len(self.raw_requestline) > 65536:
+            self.requestline = self.request_version = self.command = ""
+            self.send_error(414)
+            return
+        if not self.parse_request():
+            return
+        method = getattr(self, "do_" + self.command, None)
+        if method is None:
+            self.send_error(501, f"Unsupported method ({self.command!r})")
+            return
+        method()
+        self.wfile.flush()
 
     config_seen = None
 
@@ -982,32 +1011,67 @@ def serve(port=None, upstream=None, after=None):
         os.remove(os.path.join(HOME, f"gateway.ready.{os.getpid()}"))
     except OSError:
         pass
+    try:
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
     threading.Thread(target=_watch_plugin, args=(srv,), daemon=True).start()
     print(time.strftime("%Y-%m-%d %H:%M:%S ") +
           f"shushkit gateway on http://127.0.0.1:{srv.server_address[1]}  ->  {Handler.upstream.geturl()}", flush=True)
 
+    closed, stopping = threading.Event(), threading.Lock()
+
     def _stopping(*_):
         # free the port at once for the next version, but let replies in progress finish
+        if not stopping.acquire(blocking=False):
+            return                                       # already stopping
+
         def go():
             srv.shutdown()
-            srv.socket.setblocking(False)                 # connections already queued here: answer them
-            while True:
-                try:
-                    req, client = srv.socket.accept()
-                except OSError:
-                    break
-                req.setblocking(True)
-                srv.process_request(req, client)
-            srv.socket.close()
+            try:
+                srv.socket.setblocking(False)             # connections already queued here: answer them
+                while True:
+                    try:
+                        req, client = srv.socket.accept()
+                    except OSError:
+                        break
+                    req.setblocking(True)
+                    srv.process_request(req, client)
+                srv.socket.close()
+            finally:
+                closed.set()
         threading.Thread(target=go, daemon=True).start()
     signal.signal(signal.SIGTERM, _stopping)
+
+    def successor():
+        """Only the gateway named in gateway.pid serves. One that finds a newer one there steps down, so no
+        two gateways ever share the port for long, however they were started."""
+        while True:
+            time.sleep(2)
+            try:
+                with open(PIDFILE) as f:
+                    other = int(f.read().strip())
+            except (OSError, ValueError):
+                continue
+            if other != os.getpid() and _ours_pid(other):
+                _log(f"replaced by gateway pid {other}: stopping")
+                _stopping()
+                return
+    threading.Thread(target=successor, daemon=True).start()
+    if after and str(after).isdigit() and int(after) != os.getpid() and _ours_pid(int(after)):
+        try:
+            os.kill(int(after), signal.SIGTERM)          # the one this replaces: it drains and exits
+        except OSError:
+            pass
     try:
         srv.serve_forever(poll_interval=0.1)
     except KeyboardInterrupt:
         return
-    srv.socket.close()
+    if not (stopping.locked() and closed.wait(10)):      # stopped another way: close it here
+        srv.socket.close()
     end = time.time() + 900
-    while Handler.active and time.time() < end:
+    while (Handler.active or Handler.busy) and time.time() < end:
         time.sleep(0.2)
 
 
@@ -1044,6 +1108,7 @@ def _watch_plugin(srv):
                 import io
                 with contextlib.redirect_stdout(io.StringIO()):
                     turn_off(everywhere=True)
+                service_remove()
                 os.remove(PLUGIN)
                 sys.stderr.write("[shushkit] the plugin was removed: gateway turned off\n")
                 threading.Thread(target=srv.shutdown, daemon=True).start()
@@ -1065,7 +1130,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 22
+GENERATION = 23
 
 
 def _keep(st):
@@ -1078,8 +1143,44 @@ def _keep(st):
     return st.get("engine") == MS.FINGERPRINT[:12] or int(st.get("built") or 0) >= MS.BUILT
 
 
-def ensure():
-    """Start the gateway in the background unless it's running; replace it after an engine update."""
+PIDFILE = os.path.join(HOME, "gateway.pid")
+
+
+def _ours_pid(pid):
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
+        return "shushkit-gateway.py serve" in out
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _kill_hung():
+    """A gateway that holds the port but doesn't answer would split the traffic with a new one."""
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return
+    if pid != os.getpid() and _ours_pid(pid):
+        _log(f"gateway (pid {pid}) is not answering: stopping it")
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def ensure(now=False):
+    """Make sure a current gateway answers. On a Mac the background service owns it (`now` is the
+    service's own call); elsewhere, or without the service, start or replace it here."""
+    if not now and service_wanted():
+        if not service_running():
+            service_install()
+        for _ in range(100):                             # the service starts it within a second or two
+            st = status(timeout=0.5)
+            if st:
+                return st
+            time.sleep(0.1)
+        return None
     st = status()
     if st and _keep(st):
         return st
@@ -1089,6 +1190,8 @@ def ensure():
         st = status()
         if st and _keep(st):
             return st
+        if not st:
+            _kill_hung()
         cmd = [sys.executable, os.path.realpath(__file__), "serve"] + (["--after", str(st["pid"])] if st else [])
         with open(os.path.join(HOME, "gateway.log"), "a") as log:
             new = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
@@ -1108,6 +1211,129 @@ def ensure():
             if new.poll() is not None:
                 return status()
         return status()
+
+
+# ───────────────────────── background service (macOS) ─────────────────────────
+# One owner for the gateway: launchd keeps `supervise` running, and only it starts, restarts and updates
+# the gateway. Sessions, hooks and other copies of the plugin just wait for it.
+SERVICE_LABEL = os.environ.get("SHUSHKIT_SERVICE_LABEL") or "dev.shushkit.gateway"
+
+
+def service_wanted():
+    if sys.platform != "darwin" or os.environ.get("SHUSHKIT_NO_SERVICE"):
+        return False
+    if os.environ.get("SHUSHKIT_SERVICE_LABEL"):
+        return True
+    import pwd                                           # a throwaway HOME (tests) never touches the real one
+    return os.path.realpath(os.path.expanduser("~")) == os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _plist():
+    return os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents", SERVICE_LABEL + ".plist")
+
+
+def _launchctl(*a):
+    try:
+        return subprocess.run(["launchctl", *a], capture_output=True, text=True, timeout=20).returncode
+    except (OSError, subprocess.SubprocessError):
+        return 1
+
+
+def service_running():
+    return os.path.exists(_plist()) and _launchctl("print", f"gui/{os.getuid()}/{SERVICE_LABEL}") == 0
+
+
+def service_install():
+    import plistlib
+    gw = os.path.join(HOME, "cli", "shushkit-gateway.py")
+    if not os.path.exists(gw):
+        gw = os.path.realpath(__file__)
+    py = shutil.which("python3") or sys.executable       # the stable path, not one Python version's folder
+    env = {"HOME": os.path.expanduser("~"), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:" + os.path.dirname(py)}
+    for k in ("SHUSHKIT_PORT", "SHUSHKIT_UPSTREAM", "SHUSHKIT_CODEX_UPSTREAM", "SHUSHKIT_SERVICE_LABEL"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    log = os.path.join(HOME, "gateway.log")
+    data = plistlib.dumps({"Label": SERVICE_LABEL, "ProgramArguments": [py, gw, "supervise"],
+                           "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 1, "ProcessType": "Background",
+                           "WorkingDirectory": os.path.expanduser("~"), "EnvironmentVariables": env,
+                           "StandardOutPath": log, "StandardErrorPath": log})
+    path = _plist()
+    try:
+        with open(path, "rb") as f:
+            same = f.read() == data
+    except OSError:
+        same = False
+    if same and service_running():
+        return True
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    if service_running():
+        _launchctl("bootout", f"gui/{os.getuid()}/{SERVICE_LABEL}")
+    with open(path + ".tmp", "wb") as f:
+        f.write(data)
+    os.replace(path + ".tmp", path)
+    return _launchctl("bootstrap", f"gui/{os.getuid()}", path) == 0 or service_running()
+
+
+def service_remove():
+    """Stop restarting the gateway. The gateway itself keeps serving sessions already using it."""
+    was = os.path.exists(_plist())
+    _launchctl("bootout", f"gui/{os.getuid()}/{SERVICE_LABEL}")
+    try:
+        os.remove(_plist())
+    except OSError:
+        pass
+    return was
+
+
+def _code_sig():
+    d = os.path.join(HOME, "cli")
+    out = []
+    for fn in ("shushkit-gateway.py", "shushkit-mask.py", "names.txt", "mask-rules.json", "lang"):
+        try:
+            st = os.stat(os.path.join(d, fn))
+            out.append((fn, st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((fn, None, None))
+    return tuple(out)
+
+
+def _in_use():
+    return is_on() or any(os.path.exists(x) for x in _ours()) or bool(os.environ.get("SHUSHKIT_SERVICE_LABEL"))
+
+
+def supervise():
+    """Run by launchd. Keeps one gateway answering, and moves it to a new release once ~/.shushkit/cli
+    has changed and settled. When this file itself changes it exits, and launchd starts the new one."""
+    me = os.path.realpath(__file__)
+    mine = os.stat(me).st_mtime_ns
+    _log("service started")
+    acted, last, misses = None, None, 0
+    while True:
+        try:
+            if os.stat(me).st_mtime_ns != mine:
+                _log("service updated: restarting")
+                return
+        except OSError:
+            pass
+        sig = _code_sig()
+        st = status(timeout=2)
+        misses = 0 if st else misses + 1
+        down = misses >= 2 and _in_use()                 # twice in a row: a busy gateway is not a dead one
+        changed = sig != acted and sig == last           # changed, and not still being copied
+        if down or changed:
+            if down:
+                _log("gateway not answering: starting it")
+            try:
+                subprocess.run([sys.executable, me, "ensure", "--now"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+                               start_new_session=True)  # outlives this service if launchd restarts it
+            except (OSError, subprocess.SubprocessError):
+                pass
+            acted, misses = sig, 0
+        last = sig
+        time.sleep(0.5)
 
 
 def _stop(st):
@@ -1951,9 +2177,23 @@ def main():
     cmd, rest = (sys.argv[1] if len(sys.argv) > 1 else "status"), sys.argv[2:]
     if cmd == "serve":
         serve(after=rest[1] if rest[:1] == ["--after"] and len(rest) > 1 else None)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)                                      # no interpreter teardown racing daemon threads
     elif cmd == "ensure":                                # from the SessionStart hook: quiet, only if in use
-        if is_on() or is_on([os.path.join(os.environ.get("CLAUDE_PROJECT_DIR") or ".", LOCAL)]) or os.environ.get("ANTHROPIC_BASE_URL") == _url():
+        if "--now" in rest:                              # the background service
+            ensure(now=True)
+        elif is_on() or is_on([os.path.join(os.environ.get("CLAUDE_PROJECT_DIR") or ".", LOCAL)]) or os.environ.get("ANTHROPIC_BASE_URL") == _url():
             ensure()
+    elif cmd == "supervise":
+        supervise()
+    elif cmd == "service":
+        if rest[:1] == ["remove"]:
+            print("service removed" if service_remove() else "no service")
+        elif not service_wanted():
+            print("no background service here (macOS only); the gateway starts with each session")
+        else:
+            print("service:", "running" if service_running() else "not running (it starts with your next session)")
     elif cmd == "run":
         _no_other_gateway(_settings_files())
         if not ensure():
@@ -2020,6 +2260,7 @@ def main():
     elif cmd == "off":
         turn_off()
     elif cmd == "stop":
+        service_remove()                                 # or it would start the gateway again
         st = status()
         for p in _ours():
             print("warning: Claude Code is still set to use the gateway in", p, "(shushkit off --everywhere)")
@@ -2047,6 +2288,8 @@ def main():
               f"{st['images_withheld']} images withheld" if st else "not running")
         sys.stdout.write("  ")
         codex()
+        if service_wanted():
+            print("  background service:", "running (restarts the gateway if it stops)" if service_running() else "not running")
     else:
         print(__doc__)
 

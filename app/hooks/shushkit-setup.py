@@ -19,15 +19,37 @@ cli = os.path.join(home, ".shushkit", "cli")
 
 try:
     os.makedirs(cli, exist_ok=True)
+    import re
+
+    def _release(d):
+        """(generation, build time) of the gateway in a folder; an older plugin copy never overwrites a newer one,
+        since sessions opened before an update keep running this hook from their old copy."""
+        try:
+            gw = os.path.join(d, "shushkit-gateway.py")
+            m = re.search(r"^GENERATION = (\d+)", open(gw, encoding="utf-8").read(), re.M)
+            return (int(m.group(1)) if m else 0, os.path.getmtime(gw))
+        except OSError:
+            return (-1, 0)
+
+    def _put(src, dst):
+        data = open(src, "rb").read()
+        if not os.path.exists(dst) or open(dst, "rb").read() != data:
+            with open(dst + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(dst + ".tmp", dst)                 # never a half-written file
+            return True
+        return False
+
     # copy the bundled scripts to a stable location (keeps the CLI fresh across plugin updates)
-    for fn in ("shushkit-mask.py", "shushkit-mcp.py", "shushkit-gateway.py", "mask-rules.json",
-               "names.txt"):
-        src = os.path.join(lib, fn)
-        if os.path.exists(src):
-            data = open(src, "rb").read()
-            dst = os.path.join(cli, fn)
-            if not os.path.exists(dst) or open(dst, "rb").read() != data:
-                open(dst, "wb").write(data)
+    if _release(lib)[0] >= 0 and _release(lib) >= _release(cli):
+        for fn in ("shushkit-mask.py", "shushkit-mcp.py", "mask-rules.json", "names.txt"):
+            if os.path.exists(os.path.join(lib, fn)):
+                _put(os.path.join(lib, fn), os.path.join(cli, fn))
+        if os.path.isdir(os.path.join(lib, "lang")):
+            os.makedirs(os.path.join(cli, "lang"), exist_ok=True)
+            for fn in os.listdir(os.path.join(lib, "lang")):
+                _put(os.path.join(lib, "lang", fn), os.path.join(cli, "lang", fn))
+        _put(os.path.join(lib, "shushkit-gateway.py"), os.path.join(cli, "shushkit-gateway.py"))   # last: it marks the release
     # launcher shims next to the scripts (`shushkit` is the gateway's command)
     tools = {"shushkit-mask": "shushkit-mask", "shushkit-mcp": "shushkit-mcp",
              "shushkit": "shushkit-gateway"}
