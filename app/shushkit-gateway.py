@@ -1055,8 +1055,17 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 def _log(msg):
-    sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
-    sys.stderr.flush()
+    """A timestamped line in gateway.log, whoever writes it (the gateway, the service, a session's ensure)."""
+    line = (time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n").encode("utf-8", "replace")
+    try:
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(HOME, "gateway.log"), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError:
+        sys.stderr.write(line.decode())
 
 
 def serve(port=None, upstream=None, after=None):
@@ -1105,10 +1114,12 @@ def serve(port=None, upstream=None, after=None):
 
     closed, stopping = threading.Event(), threading.Lock()
 
-    def _stopping(*_):
+    def _stopping(*sig):
         # free the port at once for the next version, but let replies in progress finish
         if not stopping.acquire(blocking=False):
             return                                       # already stopping
+        if sig:
+            _log(f"gateway pid {os.getpid()} stopping: asked to (SIGTERM)")
 
         def go():
             srv.shutdown()
@@ -1213,7 +1224,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 29
+GENERATION = 30
 
 
 def _keep(st):
@@ -1229,11 +1240,32 @@ def _keep(st):
 PIDFILE = os.path.join(HOME, "gateway.pid")
 
 
+def _probe(port=None, timeout=3.0):
+    """"ok" if the gateway answers, "busy" if something holds the port but doesn't answer in time (a loaded
+    machine, a long request), "gone" if nothing accepts connections."""
+    if status(port, timeout=timeout):
+        return "ok"
+    try:
+        socket_ = __import__("socket").create_connection(("127.0.0.1", port or _port()), timeout=timeout)
+        socket_.close()
+        return "busy"
+    except OSError:
+        return "gone"
+
+
 def _ours_pid(pid):
     try:
         out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
         return "shushkit-gateway.py serve" in out
     except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
         return False
 
 
@@ -1274,6 +1306,9 @@ def ensure(now=False):
         if st and _keep(st):
             return st
         if not st:
+            if _probe(timeout=5) == "busy":
+                _log("gateway is busy (holds the port, slow to answer): leaving it alone")
+                return None
             _kill_hung()
         cmd = [sys.executable, os.path.realpath(__file__), "serve"] + (["--after", str(st["pid"])] if st else [])
         with open(os.path.join(HOME, "gateway.log"), "a") as log:
@@ -1316,14 +1351,22 @@ def _plist():
 
 
 def _launchctl(*a):
+    """Exit code, or None if launchctl didn't answer (a machine under heavy load)."""
     try:
         return subprocess.run(["launchctl", *a], capture_output=True, text=True, timeout=20).returncode
     except (OSError, subprocess.SubprocessError):
-        return 1
+        return None
+
+
+_NOT_FOUND = 113                                        # launchctl print: "Could not find service"
 
 
 def service_running():
-    return os.path.exists(_plist()) and _launchctl("print", f"gui/{os.getuid()}/{SERVICE_LABEL}") == 0
+    """Only launchd saying it doesn't know the service means it isn't running. A failed or slow launchctl
+    means "don't know", and reinstalling on a guess would restart a working service."""
+    if not os.path.exists(_plist()):
+        return False
+    return _launchctl("print", f"gui/{os.getuid()}/{SERVICE_LABEL}") != _NOT_FOUND
 
 
 def service_install():
@@ -1347,12 +1390,19 @@ def service_install():
             same = f.read() == data
     except OSError:
         same = False
-    if same and service_running():
+    known = _launchctl("print", f"gui/{os.getuid()}/{SERVICE_LABEL}") if os.path.exists(path) else _NOT_FOUND
+    if same and known != _NOT_FOUND:
         return True
     os.makedirs(os.path.dirname(path), exist_ok=True)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
-    if service_running():
+    if known not in (_NOT_FOUND, 0):
+        _log("service: launchctl didn't answer; not reinstalling now")
+        return False
+    if known == 0:
+        _log("service: settings changed, reloading the service (the gateway keeps running)")
         _launchctl("bootout", f"gui/{os.getuid()}/{SERVICE_LABEL}")
+    else:
+        _log("service: not loaded, installing it")
     with open(path + ".tmp", "wb") as f:
         f.write(data)
     os.replace(path + ".tmp", path)
@@ -1391,27 +1441,41 @@ def supervise():
     has changed and settled. When this file itself changes it exits, and launchd starts the new one."""
     me = os.path.realpath(__file__)
     mine = os.stat(me).st_mtime_ns
-    _log("service started")
+    mark = os.path.join(HOME, "service.pid")
+    try:
+        with open(mark) as f:
+            prev = f.read().split()
+        how = ("ended cleanly" if prev[1:] == ["clean"] else
+               "is still running" if _alive(int(prev[0])) else "ended without exiting cleanly (killed, crashed, "
+               "or launchd reloaded it)")
+        _log(f"service started (previous service pid {prev[0]} {how})")
+    except (OSError, ValueError, IndexError):
+        _log("service started")
+    with open(mark, "w") as f:
+        f.write(str(os.getpid()))
     acted, last, misses = None, None, 0
     while True:
         try:
             if os.stat(me).st_mtime_ns != mine:
                 _log("service updated: restarting")
+                with open(mark, "w") as f:
+                    f.write(f"{os.getpid()} clean")
                 return
         except OSError:
             pass
         sig = _code_sig()
-        st = status(timeout=2)
-        misses = 0 if st else misses + 1
-        down = misses >= 2 and _in_use()                 # twice in a row: a busy gateway is not a dead one
+        state = _probe(timeout=3)
+        misses = misses + 1 if state == "gone" else 0    # slow is not gone: a busy machine must not cost it
+        down = misses >= 2 and _in_use()
         changed = sig != acted and sig == last           # changed, and not still being copied
         if down or changed:
             if down:
-                _log("gateway not answering: starting it")
+                _log("gateway not accepting connections: starting it")
             try:
-                subprocess.run([sys.executable, me, "ensure", "--now"], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
-                               start_new_session=True)  # outlives this service if launchd restarts it
+                with open(os.path.join(HOME, "gateway.log"), "a") as log:
+                    subprocess.run([sys.executable, me, "ensure", "--now"], stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=log, timeout=60,
+                                   start_new_session=True)  # outlives this service if launchd restarts it
             except (OSError, subprocess.SubprocessError):
                 pass
             acted, misses = sig, 0
