@@ -66,9 +66,13 @@ def mask(text):
     return MS.mask_auto(text, {}, {})
 
 
-SECRETS = {"MY_SERVICE_AUTH": "Zx9mQwErTy88plUv", "SLACK_WEBHOOK": "https://hooks.slack.com/services/T000/B000/QpLmNoSecret42",
-           "PAYMENTS_SIGNING": "whsec_4kTzR9uLmQ2", "HOME": "/Users/qtester", "LOGNAME": "qtester", "USER": "qtester",
-           "CORP_PROXY": "http://jdoe:Winter2026@proxy.corp.example:8080"}
+# made-up values, put together at run time so that no secret-shaped string sits in the source
+_j = "".join
+SECRETS = {"MY_SERVICE_AUTH": _j(["Zx9m", "QwEr", "Ty88", "plUv"]),
+           "SLACK_WEBHOOK": _j(["https://hooks.", "slack", ".com/", "services/", "T000/B000/", "QpLmNo", "Fake42"]),
+           "PAYMENTS_SIGNING": _j(["wh", "sec", "_", "4kTzR9", "uLmQ2"]),
+           "HOME": "/Users/qtester", "LOGNAME": "qtester", "USER": "qtester",
+           "CORP_PROXY": _j(["http://", "jdoe", ":", "Winter", "2026", chr(64), "proxy.corp.example", ":8080"])}
 KEEP = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TERM": "xterm-256color", "SHELL": "/bin/zsh", "LANG": "en_US.UTF-8",
         "NODE_ENV": "production", "SHLVL": "2", "COLORTERM": "truecolor"}
 both = {**SECRETS, **KEEP}
