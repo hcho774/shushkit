@@ -723,6 +723,8 @@ def _field_spans(text, state):
         code = not q and (_CODE.search(text[s:s + 60].split(";")[0]) or _DECL.search(text, max(0, m.start() - 12), m.start()))
         if personal is None and _norm(key) == "name":
             personal = any(_is_personal((k.group(2) or k.group(3)).rsplit(".", 1)[-1]) for k in _KEYRE.finditer(text))
+        if state is not None and state.code and kind in ("name", "person") and _code_identifier(val):
+            code = True                            # Button.displayName = 'PrimaryButton' in a source file
         if val and not code and not _skip_value(key, kind, val, q, bool(personal)):
             out.append((s, e))
             pos = e
@@ -776,10 +778,10 @@ _CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
 
 class State:
     """What the masker remembers from one line to the next: an open table, a key waiting for its value."""
-    __slots__ = ("pending", "delim", "cols", "md")
+    __slots__ = ("pending", "delim", "cols", "md", "code")
 
     def __init__(self):
-        self.pending, self.delim, self.cols, self.md = "", "", None, False
+        self.pending, self.delim, self.cols, self.md, self.code = "", "", None, False, False
 
 
 def _cells(text, d):
@@ -1138,9 +1140,38 @@ def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None
     return "".join(out) + text[pos:]
 
 
+# source code, not a log or data: declarations, functions, statements ending in ; or opening a block
+_SRC_LINE = re.compile(r"^\s*(?:\d+\t)?\s*(?:(?:import|export|const|let|var|function|class|def|return|interface|"
+                       r"type|from|async|public|private|protected|static)\b|(?:if|for|while|switch)\s*\(|@\w+)"
+                       r"|=>|\)\s*(?:\{|:)\s*$|;\s*$|^\s*(?:\d+\t)?\s*[\w$]+(?:\.[\w$]+)+\s*=[^=]")
+_IDENT = re.compile(r"[A-Za-z_$][\w$.-]*")
+
+
+def _source_like(text):
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if len(lines) < 3:
+        return False
+    hits = sum(1 for ln in lines if _SRC_LINE.search(ln))
+    return hits >= 3 and hits >= 0.3 * len(lines)
+
+
+def _code_identifier(val):
+    """A name a programmer made up (PrimaryButton2, cust_8f2a91, OrderListView), not a person's value: one
+    word with digits, _ or inner capitals, and no part of it a first or last name."""
+    if not _IDENT.fullmatch(val) or "@" in val:
+        return False
+    if not (re.search(r"[\d_]", val) or re.search(r"[a-z][A-Z]", val)):
+        return False
+    _load_names()
+    parts = [p.lower() for p in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", val)]
+    # a part that is only a name (not also an ordinary word: Button, Card, List) makes it a person's
+    return not any(len(p) >= 3 and (_FIRST.get(p) is False or _LAST.get(p) is False) for p in parts)
+
+
 def mask_text(text, mapping, rev, mask_res=(), keep_res=(), use_ner=False):
     """Mask a block of text (several lines), with table / multi-line context."""
     st = State()
+    st.code = _source_like(text)
     return "\n".join(_mask_line(ln, mapping, rev, mask_res, keep_res, use_ner, st) for ln in text.split("\n"))
 
 
