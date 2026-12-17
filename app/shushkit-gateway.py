@@ -296,7 +296,7 @@ class Masker:
         this request: Claude Code resends the whole conversation every turn. Masked text only; never the
         originals. Also which session, tool and working folder it came from, and for tool calls the tool's
         name and whether its result was an error (for the report: a path mentioned vs a file read)."""
-        if not self.cfg.get("record", True) or not isinstance(body.get("messages"), list) or not body["messages"]:
+        if not isinstance(body.get("messages"), list) or not body["messages"]:
             return
         msgs = body["messages"]
         conv = hashlib.sha256(json.dumps(msgs[0], sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass")).hexdigest()[:12]
@@ -337,7 +337,21 @@ class Masker:
         e = {"t": int(time.time()), "conv": conv, "model": body.get("model"), "turn": len(msgs), "blocks": texts}
         where = _working_folder(body)
         e.update({k: v for k, v in (("session", session), ("tool", tool), ("project", where)) if v})
-        _append_sent(e)
+        calls = getattr(self, "call_tools", None)
+        if calls is None:
+            calls = self.call_tools = {}
+        for b in texts:
+            if b.get("tool") and b.get("id"):
+                calls[b["id"]] = b["tool"]
+        if len(calls) > 5000:
+            for k in list(calls)[:2500]:
+                del calls[k]
+        try:
+            decoy_check(texts, calls, tool or "claude-code", where, session)
+        except (OSError, ValueError):
+            pass
+        if self.cfg.get("record", True):
+            _append_sent(e)
 
     @staticmethod
     def _mk(kind, value):
@@ -579,8 +593,9 @@ CAUGHT = os.path.join(HOME, "caught.jsonl")              # tokens the last check
 _files_lock = threading.Lock()
 
 
-def _append(path, obj, limit):
-    line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8", "surrogatepass")
+def _append(path, obj, limit, lines=None):
+    line = ("".join(x + "\n" for x in lines) if lines is not None else json.dumps(obj, ensure_ascii=False) + "\n"
+            ).encode("utf-8", "surrogatepass")
     with _files_lock:
         os.makedirs(HOME, mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
@@ -1198,7 +1213,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 28
+GENERATION = 29
 
 
 def _keep(st):
@@ -1779,6 +1794,135 @@ def show_html(n=20):
                  mapping, top)
 
 
+# ───────────────────────── decoys: made-up people to measure the miss rate ─────────────────────────
+DECOYS = os.path.join(HOME, "decoys.json")
+DECOY_LOG = os.path.join(HOME, "decoy.jsonl")
+# published test card numbers (Visa, Mastercard, Amex): accepted only by payment test modes
+DECOY_CARDS = {"4111111111111111", "4242424242424242", "5555555555554444", "378282246310005", "4012888888881881"}
+_DECOY_KINDS = ("name", "email", "phone", "address", "ssn", "card")
+_decoy_cache = [None, None]
+
+
+def _decoy_name(lang, rnd):
+    """A made-up name in a language the packs cover, made from the packs' and the name list's own data."""
+    MS._load_names()
+    pack = next((p for p in MS.LANGS if (p.get("language") or "").lower().startswith(lang)), None)
+    if pack and pack.get("surnames") and pack.get("script"):
+        lo, hi = (pack.get("given") or [1, 2])[:2]
+        rng = MS.re.findall(r"\\u([0-9A-Fa-f]{4})-\\u([0-9A-Fa-f]{4})", pack["script"])
+        a, b = (int(x, 16) for x in rng[-1]) if rng else (0x4E00, 0x9FFF)
+        given = "".join(chr(rnd.randint(a, b)) for _ in range(max(lo, 1) if hi <= 2 else 2))
+        gap = " " if pack.get("space_before_given") else ""
+        return rnd.choice(sorted(pack["surnames"])) + gap + given
+    firsts = sorted(k for k, w in MS._FIRST.items() if w is False and 4 <= len(k) <= 8)
+    lasts = sorted(k for k, w in MS._LAST.items() if w is False and 5 <= len(k) <= 9 and k not in MS._FIRST)
+    return f"{rnd.choice(firsts).title()} {rnd.choice(lasts).title()}"
+
+
+def decoy_new(n=12):
+    import random
+    rnd = random.SystemRandom()
+    langs = ["en", "en", "en", "korean", "japanese", "chinese"]
+    people = []
+    for i in range(n):
+        lang = langs[i % len(langs)]
+        name = _decoy_name(lang, rnd)
+        local = "decoy." + "".join(rnd.choice("abcdefghjkmnpqrstuvwxyz") for _ in range(6)) + str(rnd.randint(10, 99))
+        people.append({"id": f"D{i + 1:02d}", "lang": lang, "name": name,
+                       # .example is reserved (RFC 2606) and masked like any domain; example.com is documentation, kept readable
+                       "email": f"{local}@{rnd.choice(['mail', 'shop', 'clinic', 'studio'])}.example",
+                       "phone": f"+1 {rnd.choice([202, 312, 415, 617, 718])}-555-01{rnd.randint(0, 99):02d}",
+                       "address": f"{rnd.randint(100, 9899)} {rnd.choice(['Example', 'Sample', 'Fictional', 'Placeholder'])} "
+                                  f"{rnd.choice(['Street', 'Avenue', 'Road', 'Lane'])}",
+                       "ssn": f"987-65-432{rnd.randint(0, 9)}",
+                       "card": " ".join(MS.re.findall(r".{1,4}", rnd.choice(sorted(DECOY_CARDS))))})
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    fd = os.open(DECOYS, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"created": int(time.time()), "people": people}, f, ensure_ascii=False, indent=1)
+    return people
+
+
+def _decoys():
+    try:
+        mt = os.path.getmtime(DECOYS)
+    except OSError:
+        return []
+    if _decoy_cache[0] != mt:
+        try:
+            with open(DECOYS, encoding="utf-8") as f:
+                ppl = json.load(f).get("people") or []
+        except (OSError, ValueError):
+            ppl = []
+        vals = []
+        for p in ppl:
+            for k in _DECOY_KINDS:
+                v = p.get(k)
+                if v:
+                    forms = {v, v.replace(" ", "")} if k == "card" else {v}
+                    vals.append((p["id"], k, forms, {MS._digest(x, i) for x in forms for i in range(3)}))
+        _decoy_cache[:] = [mt, vals]
+    return _decoy_cache[1]
+
+
+def _decoy_path(role, tool):
+    if role == "tool result":
+        if tool and (tool.startswith("mcp__") or tool.startswith("mcp:")):
+            return "MCP"
+        return "log" if tool in ("Bash", "Monitor", "BashOutput", "shell", "local_shell", "exec_command") else "tool result"
+    if role and role.endswith(" result"):
+        return "MCP"                                     # the MCP proxy's records
+    return "prose"
+
+
+def decoy_check(texts, calls, tool, project, session):
+    """After masking: did a planted decoy go out in the clear? One event per decoy value per block, with its
+    id, kind and where; never the text around it."""
+    vals = _decoys()
+    if not vals:
+        return
+    events = []
+    for b in texts:
+        t = b.get("text") or ""
+        role = b.get("role")
+        if role == "assistant (tool call)":
+            continue                                     # the model's own words
+        path = _decoy_path(role, calls.get(b.get("id")) if b.get("id") else None)
+        for did, kind, forms, toks in vals:
+            clear = any(x in t for x in forms)
+            masked = not clear and any(k in t for k in toks)
+            if clear or masked:
+                ev = {"t": int(time.time()), "id": did, "kind": kind, "outcome": "missed" if clear else "masked",
+                      "path": path, "tool": tool}
+                ev.update({k: v for k, v in (("project", project), ("session", session)) if v})
+                events.append(ev)
+    if events:
+        _append(DECOY_LOG, None, 8 << 20, lines=[json.dumps(e, ensure_ascii=False) for e in events])
+
+
+def decoy_print(fmt):
+    try:
+        with open(DECOYS, encoding="utf-8") as f:
+            ppl = json.load(f)["people"]
+    except (OSError, ValueError, KeyError):
+        sys.exit("no decoys yet: `shushkit decoy new`")
+    if fmt == "json":
+        print(json.dumps([{k: v for k, v in p.items() if k != "lang"} for p in ppl], ensure_ascii=False, indent=1))
+    elif fmt == "csv":
+        print("id,customer_name,email,phone,address,ssn,card_number")
+        for p in ppl:
+            print(",".join(f'"{p[k]}"' if "," in p[k] else p[k] for k in ("id", "name", "email", "phone", "address", "ssn", "card")))
+    elif fmt == "sql":
+        for p in ppl:
+            q = lambda v: "'" + v.replace("'", "''") + "'"
+            print("INSERT INTO customers (customer_name, email, phone, address, ssn, card_number) VALUES "
+                  f"({', '.join(q(p[k]) for k in ('name', 'email', 'phone', 'address', 'ssn', 'card'))});")
+    else:
+        for i, p in enumerate(ppl):
+            print(f"2026-01-05T10:{i:02d}:00Z INFO order created customer=\"{p['name']}\" email={p['email']} "
+                  f"phone=\"{p['phone']}\" address=\"{p['address']}\"")
+
+
 # ───────────────────────── one report over many sessions ─────────────────────────
 SUMMARY = os.path.join(HOME, "summary.html")
 BLOCKED = os.path.join(HOME, "blocked.jsonl")
@@ -2218,7 +2362,18 @@ def report_data(days=7, since=None, until=None):
            "fields_since": next((x["t"] for x in sorted(allrows, key=lambda r: r.get("t") or 0)
                                  if x.get("project") or x.get("session")), None),
            "start": start, "end": min(end, now)}
-    return {"totals": totals, "misses": misses, "computer": computer, "coverage": cov,
+    dec = {"seen": 0, "masked": 0, "missed": 0, "by_kind": {}, "by_path": {}, "planted": len({d[0] for d in _decoys()})}
+    for ev in _read_jsonl(DECOY_LOG):
+        if not start <= (ev.get("t") or 0) < end:
+            continue
+        miss = ev.get("outcome") == "missed"
+        dec["seen"] += 1
+        dec["missed" if miss else "masked"] += 1
+        for key, val in (("by_kind", ev.get("kind")), ("by_path", ev.get("path"))):
+            row = dec[key].setdefault(val or "?", [0, 0])
+            row[0] += 1
+            row[1] += miss
+    return {"totals": totals, "misses": misses, "computer": computer, "coverage": cov, "decoys": dec,
             "breakdowns": {"tool": tool, "project": project, "project_unknown": project_unknown,
                            "session": session, "conversation": convs}}
 
@@ -2322,6 +2477,19 @@ def report_html(days=7, since=None, until=None):
         "not leaks; \"names-list word\" and \"unknown\" may be personal data.</p>",
         (f"<p>Tokens explained by neither rule (look them up with <code>shushkit show</code>): "
          f"{esc(', '.join(alarm['tokens'][:50]))}</p>" if alarm["tokens"] else ""),
+        "<h2>Decoys: the miss rate on values you planted</h2>",
+        (table(["", "count"], [["decoy values seen going out", R["decoys"]["seen"]], ["masked", R["decoys"]["masked"]],
+                               ["missed (went out in the clear)", R["decoys"]["missed"]]]) +
+         table(["kind", "seen", "missed", "miss rate"],
+               [[k, a, b_, f"{100 * b_ / a:.0f}%"] for k, (a, b_) in sorted(R["decoys"]["by_kind"].items())]) +
+         table(["path", "seen", "missed", "miss rate"],
+               [[k, a, b_, f"{100 * b_ / a:.0f}%"] for k, (a, b_) in sorted(R["decoys"]["by_path"].items())])
+         if R["decoys"]["seen"] else
+         f"<p class='n'>{R['decoys']['planted']} decoy(s) planted, none seen going out in this period.</p>"),
+        "<p class='n'>This measures only what you planted (<code>shushkit decoy new</code>, then put "
+        "<code>shushkit decoy print --format sql|csv|json|log</code> into a dev database, logs or documents), on the "
+        "paths it went through. Decoys are found the same way real values are; they are not given to the masker. "
+        "Real data in other shapes can be missed more or less often.</p>",
         "<h2>What the AI saw of this computer</h2>",
         f"<p class='n'>From the text of {co['calls']} tool call(s) the AI made. A path in a tool call means it was "
         f"mentioned. For {co['calls_linked']} call(s) recorded with their result: {co['reads_with_content']} returned content, "
@@ -2895,6 +3063,28 @@ def main():
             print("Opened the report in the browser." if _open(show_html(n or 20)) else f"Report written to {REPORT}")
         else:
             show(n or 3)
+    elif cmd == "decoy":
+        sub = rest[0] if rest else ""
+        if sub == "new":
+            n = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 12
+            ppl = decoy_new(n)
+            print(f"{len(ppl)} made-up people saved in ~/.shushkit/decoys.json. Plant them where the AI will read them "
+                  "(a dev database, a log, a document): `shushkit decoy print --format sql|csv|json|log`. "
+                  "`shushkit report` shows how many went out in the clear.")
+        elif sub == "print":
+            fmt = rest[rest.index("--format") + 1] if "--format" in rest and rest.index("--format") + 1 < len(rest) else "log"
+            if fmt not in ("sql", "csv", "json", "log"):
+                sys.exit("formats: sql, csv, json, log")
+            decoy_print(fmt)
+        elif sub == "remove":
+            for f in (DECOYS, DECOY_LOG):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            print("decoys and their results removed")
+        else:
+            sys.exit("usage: shushkit decoy new [N] | print [--format sql|csv|json|log] | remove")
     elif cmd == "report":
         def _opt(flag):
             return rest[rest.index(flag) + 1] if flag in rest and rest.index(flag) + 1 < len(rest) else None

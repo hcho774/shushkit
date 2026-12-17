@@ -149,6 +149,17 @@ traffic of apps that doesn't pass the gateway (only their MCP servers, if protec
 summary started, whether a masked or missed value is really personal data (that is an estimate), and whether
 a path the AI mentioned was read, for calls recorded before results were logged.
 
+## Measure the miss rate with decoys
+
+`shushkit decoy new` makes a set of made-up people (names in English, Korean, Japanese and Chinese,
+emails on the reserved `.example` domain, phones in the 555-0100 to 0199 fiction range, SSN-like numbers in
+the 987-65-432x advertising range, published test card numbers). `shushkit decoy print --format
+sql|csv|json|log` prints them for you to plant in a dev database, a log or a document. They are not given to
+the masker: it has to find them the way it finds real values. The gateway (and the MCP proxy) only notes,
+after masking, whether each one went out masked or in the clear, with its id, kind and path, and
+`shushkit report` shows the miss rate by kind and path. It measures only what you planted, in the shapes you
+planted it; the names are made up but could match a real person's. `shushkit decoy remove` deletes them.
+
 ## Use
 
 ```bash

@@ -114,6 +114,36 @@ def _mask_result(result, mapping, rev, keep_res, mask_res):
     return out
 
 
+def _decoys_check(name, text):
+    """Planted decoys (`shushkit decoy new`): went out masked or in the clear? Id, kind and server only."""
+    home = os.path.expanduser("~/.shushkit")
+    try:
+        with open(os.path.join(home, "decoys.json"), encoding="utf-8") as f:
+            ppl = json.load(f).get("people") or []
+    except (OSError, ValueError):
+        return
+    import time
+    lines = []
+    for p in ppl:
+        for k in ("name", "email", "phone", "address", "ssn", "card"):
+            v = p.get(k)
+            if not v:
+                continue
+            forms = {v, v.replace(" ", "")} if k == "card" else {v}
+            clear = any(x in text for x in forms)
+            masked = not clear and any(MS._digest(x, i) in text for x in forms for i in range(3))
+            if clear or masked:
+                lines.append(json.dumps({"t": int(time.time()), "id": p.get("id"), "kind": k,
+                                         "outcome": "missed" if clear else "masked", "path": "MCP",
+                                         "tool": "mcp:" + name}) + "\n")
+    if lines:
+        fd = os.open(os.path.join(home, "decoy.jsonl"), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, "".join(lines).encode())
+        finally:
+            os.close(fd)
+
+
 def _record(name, method, out, withheld=False):
     """So you can see it work (`shushkit show`, `shushkit mcp`): the masked result, never the original."""
     try:
@@ -121,6 +151,8 @@ def _record(name, method, out, withheld=False):
         os.makedirs(home, mode=0o700, exist_ok=True)
         path = os.path.join(home, "sent.jsonl")
         text = "[Shushkit withheld this result: it could not be masked]" if withheld else out[:20000]
+        if not withheld:
+            _decoys_check(name, out)
         line = json.dumps({"t": int(time.time()), "conv": "mcp:" + name, "model": "MCP · " + name, "turn": method,
                            "blocks": [{"role": f"{method} result", "text": text}], "withheld": withheld},
                           ensure_ascii=False) + "\n"
