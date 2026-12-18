@@ -216,6 +216,10 @@ lim = GW.SENT_LIMIT
 GW.SENT_LIMIT = 3000
 for i in range(40):
     GW._append_sent(entry(now - 30 + i % 20, "c9", [b("user", f"{i} " + "z" * 200)]))
+for _ in range(300):                                   # the trim runs in the background, after the summary pass
+    if not GW._trimming.locked():
+        break
+    time.sleep(0.1)
 GW.SENT_LIMIT = lim
 check("…the trim really happened", len(open(os.path.join(SK, "sent.jsonl")).read().splitlines()) < 40)
 GW.summarize()

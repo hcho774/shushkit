@@ -28,11 +28,15 @@ def _port():
 
 
 def _status(port, sid):
+    """The gateway's answer; "refused" if nothing listens on its port; None if it was too slow to say
+    (a loaded machine): that is not a stopped gateway, and the user isn't told it is."""
     try:
-        c = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
         c.request("GET", "/shushkit/status?session=" + urllib.parse.quote(sid))
         d = json.loads(c.getresponse().read())
         return d if d.get("shushkit") else None
+    except ConnectionRefusedError:
+        return "refused"
     except (OSError, ValueError, http.client.HTTPException):
         return None
 
@@ -112,10 +116,13 @@ def footer(sid, turn):
     url = f"http://127.0.0.1:{port}"
     if os.environ.get("ANTHROPIC_BASE_URL") == url:
         st = _status(port, sid)
-        if not st:
+        if st == "refused":
             _restart()
-            line = ("⚠ Shushkit: the gateway had stopped, so the model couldn't be reached. It is starting again: "
-                    "send your message once more.")
+            line = ("⚠ Shushkit: the gateway isn't answering right now; it is being started again. If your next "
+                    "message fails, send it once more.")
+        elif not st:
+            me.pop("turn", None)                         # too slow to answer: say nothing, try next turn
+            line = ""
         else:
             c = st.get("session") or {}
             lv = st.get("level")

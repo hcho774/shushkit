@@ -5,6 +5,7 @@ only. The service runs it once a day when the gateway is idle. Throwaway HOME. R
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import time
 
@@ -75,10 +76,12 @@ check("a second run looks only at what is new", r2["requests"] == 0, r2)
 # when the service runs it
 due = GW._recheck_due
 D = 86400
-check("due: a day since the last run, idle, low load", due(now - D - 60, now, idle=900, load=3))
-check("not due: ran today", not due(now - 3600, now, idle=900, load=3))
-check("not due: the gateway is busy", not due(now - D - 60, now, idle=60, load=3))
-check("not due: the machine is loaded", not due(now - D - 60, now, idle=900, load=25))
-check("due when it never ran", due(None, now, idle=900, load=3))
+check("due: a day since the last run", due(now - D - 60, now))
+check("not due: ran today", not due(now - 3600, now))
+check("due on a machine that is never idle (it runs in the background)", due(now - D - 60, now, idle=0, load=120))
+check("due when it never ran", due(None, now))
+bg = GW._background(["python3", "x", "recheck"])
+check("runs at the lowest priority", bg[-3:] == ["python3", "x", "recheck"] and "19" in bg and
+      ("/usr/sbin/taskpolicy" in bg) == (sys.platform == "darwin" and os.path.exists("/usr/sbin/taskpolicy")), bg)
 print(f"\n{_p} passed, {_f} failed")
 raise SystemExit(1 if _f else 0)

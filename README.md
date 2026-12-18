@@ -192,8 +192,8 @@ ever sees the token. What it doesn't do or can break:
 
 ## The daily recheck
 
-Once a day, when the gateway has had no request for ten minutes and the machine isn't busy, the background
-service re-reads what was sent since the last run with everything Shushkit knows by then (`shushkit recheck`
+Once a day the background service re-reads what was sent since the last run, at the lowest priority the
+system offers (background QoS on macOS: only spare CPU and disk, and nothing a request waits for), with everything Shushkit knows by then (`shushkit recheck`
 runs it by hand). It counts values that are known now but went out in the clear, and how many more items
 level 5 would have masked; the report shows them under "found late by the recheck". With
 `"recheck_mask": true` the ones that look like a person are also masked by the last check from then on (off by
@@ -269,7 +269,10 @@ on `127.0.0.1` only, and refuses a request it can't mask instead of sending it.
 - **It doesn't cover tools that route requests through their own servers**, such as Cursor, beyond the logs
   and MCP servers you wrap yourself.
 - **It is not a sandbox.** The hook reads a command before it runs. It follows variables set earlier on the
-  same line, `$( )` that prints a path, and scripts in your workspace that the command runs; it can't follow
+  same line, `$( )` that prints a path, and scripts in your workspace that the command runs. In code run inline
+  (`python3 - <<EOF`, `node -e`) it counts only what the code reads or runs, the same rule as for a script file,
+  so code that only mentions `.env` or `key` isn't stopped; `grep -c`, `-l` and `-q` print no contents and are
+  allowed on any file. It can't follow
   a path read from a file at run time (`cat $(cat list.txt)`), a script written and run in the same command or
   kept outside the workspace, or a program that builds the path in code. Shell and console history files
   (`.zsh_history`, `.bash_history`, psql, python and others) are blocked like `.env` files, and a printed

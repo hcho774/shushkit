@@ -251,7 +251,14 @@ def _substitute(cmd, cwd, sec):
 
 # in a script file, a path counts only where it is handed to a read: a test or a scanner names paths as text
 _READ_CALL = re.compile(r"\b(?:open|io\.open|codecs\.open|readFileSync|readFile|createReadStream|File\.read|IO\.read|"
-                        r"file_get_contents|fopen)\s*\(|\bPath\s*\(")
+                        r"file_get_contents|fopen|read_csv|read_json|read_table|read_excel|loadtxt|load_dotenv|"
+                        r"dotenv_values|copyfile|copy2?|fileinput\.input|Bun\.file|readTextFile|readTextFileSync)\s*\("
+                        r"|\bPath\s*\(")
+# code that hands a string to a shell or starts a program with it
+_RUN_CALL = re.compile(r"\b(?:subprocess\.(?:run|call|check_call|check_output|Popen|getoutput|getstatusoutput)|"
+                       r"os\.(?:system|popen|exec\w*|spawn\w*)|execSync|execFileSync|spawnSync|spawn|exec|execFile|"
+                       r"system|popen|shell_exec|passthru|proc_open)\s*\(")
+_ASSIGN_STR = re.compile(r"""(?:^|[;\n{])[ \t]*(?:const |let |var |my |\$)?([A-Za-z_]\w*)[ \t]*=[ \t]*(?:[rbfu]{0,2})["']([^"'\n]+)["']""")
 _WRITE_MODE = re.compile(r"""^\s*["'][wax]""")
 
 
@@ -280,6 +287,31 @@ def _read_args(text):
             return '"' + path + '"'
         out.append(re.sub(r"(?:os\.)?path\.join\(((?:[^()]|\([^()]*\))*)\)", joined, args))
     return "\n".join(out)
+
+
+def _secret_in_inline(code, cwd, sec, depth):
+    """Code run straight from the command line (`python3 - <<EOF`, `node -e '...'`): the same rule as a script
+    file. What it reads counts, with a name it set earlier on (`p = ".env"; open(p)`), and so does a command
+    it runs. A path it only writes down (an edit to a file, a test, a .gitignore line) doesn't."""
+    named = {m.group(1): m.group(2) for m in _ASSIGN_STR.finditer(code)}
+    args = _read_args(code)
+    if named and args:
+        args = re.sub(r"(?<![\w.'\"])([A-Za-z_]\w*)(?![\w'\"(])",
+                      lambda m: '"' + named[m.group(1)] + '"' if m.group(1) in named else m.group(0), args)
+    hit = _secret_in_code(args, cwd, sec)
+    if hit:
+        return hit
+    for m in _RUN_CALL.finditer(code):
+        d, i, end = 1, m.end(), min(len(code), m.end() + 600)
+        while i < end and d:
+            d += {"(": 1, ")": -1}.get(code[i], 0)
+            i += 1
+        strs = [named.get(w, w) for w in re.findall(r"""["']([^"'\n]*)["']|\b([A-Za-z_]\w*)\b""", code[m.end():i - 1])
+                for w in w if w]
+        line = " ".join(x for x in strs if x in named.values() or x not in named)
+        if line.strip() and _secret_in_command(line, cwd, sec, depth + 1):
+            return _secret_in_command(line, cwd, sec, depth + 1)
+    return None
 
 
 def _script_of(name, args, cwd):
@@ -335,8 +367,9 @@ def _secret_in_command(cmd, cwd, sec, depth=0):
     for head, body in bodies:                    # `python3 <<EOF` runs its body; `cat <<EOF` just writes it
         first = [w for w in re.split(r"[|;&]\s*", head)[-1].split() if w not in _WRAPPERS]
         if first and _CODE_RUNNERS.match(os.path.basename(first[0])):
+            shell = os.path.basename(first[0]) in ("sh", "bash", "zsh")
             for d in dirs:
-                hit = _secret_in_code(body, d, sec)
+                hit = _secret_in_command(body, d, sec, depth + 1) if shell else _secret_in_inline(body, d, sec, depth)
                 if hit:
                     return hit
     flat = _QUOTED_OR_COMMENT.sub(lambda m: "" if m.group()[0] == "#" else m.group(), flat)
@@ -375,6 +408,15 @@ def _secret_in_command(cmd, cwd, sec, depth=0):
             cwd = os.path.normpath(os.path.join(cwd, to))
         seg = []
     return None
+
+
+def _quiet_grep(args):
+    for a in args:
+        if a in ("--count", "--files-with-matches", "--files-without-match", "--quiet", "--silent"):
+            return True
+        if re.fullmatch(r"-[A-Za-z]+", a) and re.search(r"[clLq]", a) and not re.search(r"[efmABCgtTjoO]", a):
+            return True
+    return False
 
 
 def _glob_hits_env(g):
@@ -441,11 +483,14 @@ def _segment(seg, cwd, sec, depth):
     if _CODE_RUNNERS.match(name):
         for k, a in enumerate(args[:-1]):
             if a in ("-c", "-e", "-p", "-pe", "--eval", "--print", "-r", "-ne"):
-                hit = _secret_in_code(args[k + 1], cwd, sec)
+                hit = (_secret_in_command(args[k + 1], cwd, sec, depth + 1) if name in ("sh", "bash", "zsh")
+                       else _secret_in_inline(args[k + 1], cwd, sec, depth))
                 if hit:
                     return hit
     if name in _HARMLESS:
         return None
+    if name in ("grep", "egrep", "fgrep", "rg", "ag", "ack") and _quiet_grep(args):
+        return None                              # grep -c / -l / -q: counts, file names or nothing
     if name == "find" and not any(a.startswith(("-exec", "-ok")) for a in args):
         return None
     if name == "git":

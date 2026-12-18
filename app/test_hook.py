@@ -22,9 +22,16 @@ def check(name, cond, detail=""):
         print(f"  ✗ {name}" + (f"  — {detail}" if detail else ""))
 
 
+RUN_HOME = tempfile.mkdtemp(prefix="shushkit-hook-")    # what it blocks is logged here, not in your own ~/.shushkit
+os.makedirs(os.path.join(RUN_HOME, ".shushkit"))
+for _n in ("key", "stream-map.json"):
+    open(os.path.join(RUN_HOME, ".shushkit", _n), "w").close()
+
+
 def run(payload, cwd=HERE):
     out = subprocess.run([sys.executable, HOOK], input=json.dumps(payload).encode(),
-                         stdout=subprocess.PIPE, cwd=cwd, timeout=10).stdout.decode().strip()
+                         stdout=subprocess.PIPE, cwd=cwd, env=dict(os.environ, HOME=RUN_HOME),
+                         timeout=10).stdout.decode().strip()
     return json.loads(out) if out else None
 
 
@@ -238,6 +245,45 @@ check("allow_files exempts .env", not mod._is_secret(".env", [], mod._compile([r
 check("allow_files never opens the unmask map",
       mod._is_secret("/h/.shushkit/stream-map.json", [], mod._compile([".*"])))
 check("block_files extends (adds *.secret)", mod._is_secret("x.secret", mod._compile([r"\.secret$"]), []))
+
+
+# ── false blocks seen in real sessions (0.21.1): inline code that only writes a path down must run ──
+HD = "python3 - <<'EOF'\n{}\nEOF"
+for name, body in [
+    ("JS property .key in an edit", "p='src/build.ts'\ns=open(p).read()\ns=s.replace(\"if (i.key) {\", \"if (i.key && c.key) {\")\nopen(p,'w').write(s)"),
+    ("JSX {t(g.key)} in an edit", "s=open('dict.ts').read()\ns=s.replace(\"{t(g.key)}\",\"{t(g.label)}\")\nopen('dict.ts','w').write(s)"),
+    ("a test written as text", "p='test_x.py'; s=open(p).read()\ns=s.replace('A', 'cmd = \"cd ~/.shushkit && cat key\"')\nopen(p,'w').write(s)"),
+    (".gitignore line", "open('.gitignore','a').write('.env\\n.env.local\\nid_rsa\\n')"),
+    ("a path in a dict literal", "CFG={'env_file': '.env.production', 'key': 'server.pem'}\nprint(len(CFG))"),
+    ("reads an ordinary file", "import json\nprint(json.load(open('package.json'))['name'])"),
+]:
+    check(f"inline code runs: {name}", not is_deny(bash(HD.format(body))), body)
+check("inline node -e with .key property runs", not is_deny(bash("node -e \"const o={key:1};console.log(o.key)\"")))
+check("python -c that writes .env.example runs",
+      not is_deny(bash("python3 -c \"open('.env.example','w').write('A=1')\"")))
+for cmd in ("grep -c PREVIEW_PASSWORD .vercel/.env.production.local", "grep -q DB_URL .env", "grep -l TOKEN .env .env.local",
+            "rg --count API_KEY .env", "grep -rc SECRET .env"):
+    check(f"counts / names only: {cmd}", not is_deny(bash(cmd)))
+
+# ── …and inline code that reads a secret is still refused ──
+for name, body in [
+    ("open('.env')", "print(open('.env').read())"),
+    ("a name set first", "p = '.env'\nprint(open(p).read())"),
+    ("subprocess cat", "import subprocess\nsubprocess.run(['cat', '.env'])"),
+    ("os.system on history", "import os\nos.system('cat ~/.zsh_history')"),
+    ("dotenv_values", "from dotenv import dotenv_values\nprint(dotenv_values('.env.local'))"),
+    ("pandas read_csv of secrets", "import pandas as pd\nprint(pd.read_csv('secrets.csv'))"),
+    ("Path.read_text", "from pathlib import Path\nprint(Path('.env').read_text())"),
+    ("the unmask map", "import json\nprint(json.load(open('/h/.shushkit/stream-map.json')))"),
+]:
+    check(f"inline code refused: {name}", is_deny(bash(HD.format(body))), body)
+check("node -e readFileSync('.env') refused", is_deny(bash("node -e \"console.log(require('fs').readFileSync('.env','utf8'))\"")))
+check("python -c in ~/.shushkit reading the map refused",
+      is_deny(bash("cd ~/.shushkit && python3 -c \"print(open('stream-map.json').read())\"")))
+check("bash heredoc that cats .env refused", is_deny(bash("bash <<'EOF'\ncat .env\nEOF")))
+check("grep -o on .env still refused (prints matches)", is_deny(bash("grep -o '^[A-Z_]*=.*' .env")))
+check("grep -c with -e still counts only", not is_deny(bash("grep -c -e TOKEN .env")))
+check("plain grep on .env still refused", is_deny(bash("grep TOKEN .env")))
 
 print(f"\n{_p} passed, {_f} failed")
 raise SystemExit(1 if _f else 0)

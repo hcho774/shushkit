@@ -658,16 +658,60 @@ def _append(path, obj, limit, lines=None):
             size = os.fstat(fd).st_size
         finally:
             os.close(fd)
-        if size > limit:                                 # keep the newer half
-            if path == SENT:
-                _summarize_apart()                       # what is about to go is kept as counts
-            with open(path, "rb") as f:
-                f.seek(size - limit // 2)
-                tail = f.read().split(b"\n", 1)[-1]
-            tmp = path + ".tmp"
-            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "wb") as f:
-                f.write(tail)
-            os.replace(tmp, path)
+        if size <= limit:
+            return
+        if path != SENT:
+            _trim(path, limit)
+            return
+        if _trimming.locked():
+            return
+        _trimming.acquire()
+
+    def later():                                         # sent.jsonl: counted first, in its own process
+        try:
+            _summarize_apart()
+            with _files_lock:
+                _trim(path, limit)
+        except OSError:
+            pass
+        finally:
+            _trimming.release()
+    threading.Thread(target=later, daemon=True).start()
+
+
+_trimming = threading.Lock()
+
+
+def _trim(path, limit):
+    """Keep the newer half. The caller holds _files_lock."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size <= limit:
+        return
+    with open(path, "rb") as f:
+        f.seek(size - limit // 2)
+        tail = f.read().split(b"\n", 1)[-1]
+    tmp = path + ".tmp"
+    with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "wb") as f:
+        f.write(tail)
+    os.replace(tmp, path)
+
+
+TIMING = os.path.join(HOME, "timing.jsonl")              # what the gateway added to each request, in ms
+TIMING_LIMIT = 2 << 20
+
+
+def _timing(kind, mask_s, reply_s, total_s):
+    try:
+        _append(TIMING, {"t": int(time.time()), "kind": kind, "mask_ms": round(mask_s * 1000, 1),
+                         "reply_ms": round(reply_s * 1000, 1), "total_ms": round(total_s * 1000)}, TIMING_LIMIT)
+    except OSError:
+        pass
+    if mask_s + reply_s > 5:
+        _log(f"slow: Shushkit added {mask_s + reply_s:.1f} s to a {kind} request "
+             f"(masking {mask_s:.1f} s, reply {reply_s:.1f} s)")
 
 
 SENT_LIMIT = 8 << 20        # past this, the older half of sent.jsonl is dropped
@@ -907,6 +951,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     started = time.time()
     requests = active = busy = 0
     gate = threading.Lock()
+    building = threading.Lock()                          # only the masker build: it can take seconds
+
+    def setup(self):
+        _current[threading.get_ident()] = self
+        self.t0, self.phase, self.kind, self.mask_s = time.time(), "waiting for a request", "?", None
+        super().setup()
 
     def handle_one_request(self):
         """Counted from the first byte of a request to the last byte of its reply, so a gateway that is
@@ -915,6 +965,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.raw_requestline:
             self.close_connection = True
             return
+        self.t0, self.phase, self.kind, self.mask_s = time.time(), "reading the request", "?", None
         with Handler.gate:
             Handler.busy += 1
         try:
@@ -922,6 +973,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             with Handler.gate:
                 Handler.busy -= 1
+            if self.mask_s is not None:
+                _timing(self.kind, self.mask_s, getattr(self, "reply_s", 0.0), time.time() - self.t0)
 
     def _one(self):
         if len(self.raw_requestline) > 65536:
@@ -949,7 +1002,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             now = (st.st_mtime_ns, st.st_size)
         except OSError:
             now = None
-        with cls.gate:
+        if cls.masker is not None and now == cls.config_seen:
+            return cls.masker
+        with cls.building:                               # not cls.gate: every connection takes that one
             if cls.masker is None or now != cls.config_seen:
                 cfg = _global_config(strict=True)
                 if cls.masker is None or cfg != cls.masker.cfg:
@@ -979,7 +1034,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if host not in ("127.0.0.1", "localhost", "[::1]"):
             return self._refuse(403, "unexpected Host header")
         path = urllib.parse.urlparse(self.path).path
+        self.kind = "status" if path.startswith("/shushkit/") else "codex" if _is_codex(self.headers, path) else \
+            "count_tokens" if path.endswith("count_tokens") else "claude"
         if path == "/shushkit/status":
+            self.phase = "answering a status check"
             m = self.masker or Masker.__new__(Masker)
             sid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("session", [""])[0]
             return self._send(200, {"session": getattr(m, "sessions", {}).get(sid) if sid else None,"shushkit": True, "pid": os.getpid(), "requests": Handler.requests,
@@ -1015,6 +1073,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 msg = json.loads(raw)
             except ValueError:
                 return self._refuse(400, "request body is not JSON")
+            self.phase = "masking the request"
+            m0 = time.time()
             try:
                 masker = self.current_masker()
             except (ValueError, OSError, sqlite3.Error) as e:
@@ -1029,6 +1089,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 chain_append(body)
             except OSError as e:
                 sys.stderr.write(f"[shushkit] record: {type(e).__name__}\n")
+            self.mask_s = time.time() - m0
         self.used = masker if body is not None else None
         with Handler.gate:
             Handler.requests += body is not None
@@ -1051,6 +1112,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         target = url.path.rstrip("/") + (self.path[3:] if codex and self.path.startswith("/v1/") else self.path)
         conn = _connect(url, self.tls)
         started = False
+        self.phase, self.reply_s = "waiting for the model", 0.0
         try:
             try:
                 conn.request(self.command, target, body=body, headers=hdr)
@@ -1068,6 +1130,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             started = True
+            self.phase = "sending the reply"
             if no_body:
                 return
             ear = (ReplyOA if codex else Reply)(self.used) if self.used and r.status == 200 and \
@@ -1086,10 +1149,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     break
                 if ear and not sse:
                     whole.append(chunk)
+                elif ear:
+                    r0 = time.time()
+                    out = ear.feed(chunk)
+                    self.reply_s += time.time() - r0
+                    emit(out)
                 else:
-                    emit(ear.feed(chunk) if ear else chunk)
+                    emit(chunk)
             if ear:
-                emit(ear.end() if sse else ear.whole(b"".join(whole)))
+                r0 = time.time()
+                out = ear.end() if sse else ear.whole(b"".join(whole))
+                self.reply_s += time.time() - r0
+                emit(out)
             self.wfile.write(b"0\r\n\r\n")
         except (OSError, http.client.HTTPException):     # either side hung up: cut the line, don't fake an ending
             self.close_connection = True
@@ -1108,7 +1179,25 @@ class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 64
 
     def handle_error(self, request, client_address):     # no tracebacks: they can quote request data
-        sys.stderr.write(f"[shushkit] connection error: {sys.exc_info()[0].__name__}\n")
+        """Logged with when, what kind of request, how far it got and after how long: a client that hung up
+        while the model was still answering is a client that gave up; one that hung up on a status check
+        after its own short timeout says the gateway was slow to answer."""
+        err = sys.exc_info()[0].__name__
+        h = _current.get(threading.get_ident())
+        if h is None:
+            return _log(f"connection error: {err}")
+        _log(f"connection closed by the client ({h.kind}, {h.phase}, after {time.time() - h.t0:.2f} s): {err}"
+             if err in ("BrokenPipeError", "ConnectionResetError", "ConnectionAbortedError") else
+             f"connection error ({h.kind}, {h.phase}, after {time.time() - h.t0:.2f} s): {err}")
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _current.pop(threading.get_ident(), None)
+
+
+_current = {}                                            # thread -> the handler it runs, for handle_error
 
 
 def _log(msg):
@@ -1136,6 +1225,13 @@ def serve(port=None, upstream=None, after=None):
     if not after and status(addr[1], timeout=1):          # sharing the port is only for a handover
         _log("gateway already running: this one exits")
         return
+    def warm():
+        try:
+            Handler.current_masker()
+        except Exception:
+            pass                                         # a broken config: requests will say so
+    if after:
+        warm()                                           # a handover: ready before it takes any request
     if after:
         try:
             open(os.path.join(HOME, f"gateway.ready.{os.getpid()}"), "w").close()
@@ -1164,6 +1260,8 @@ def serve(port=None, upstream=None, after=None):
             f.write(str(os.getpid()))
     except OSError:
         pass
+    if not after:
+        threading.Thread(target=warm, daemon=True).start()   # nothing answers yet: take the port first
     threading.Thread(target=_watch_plugin, args=(srv,), daemon=True).start()
     threading.Thread(target=_summary_loop, daemon=True).start()
     print(time.strftime("%Y-%m-%d %H:%M:%S ") +
@@ -1281,7 +1379,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 37
+GENERATION = 38
+VERSION = "0.21.1"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
@@ -1305,6 +1404,8 @@ def _probe(port=None, timeout=3.0):
     try:
         socket_ = __import__("socket").create_connection(("127.0.0.1", port or _port()), timeout=timeout)
         socket_.close()
+        return "busy"
+    except TimeoutError:                                 # its queue is full or the machine is loaded: not gone
         return "busy"
     except OSError:
         return "gone"
@@ -1498,6 +1599,75 @@ def _in_use():
     return is_on() or any(os.path.exists(x) for x in _ours()) or bool(os.environ.get("SHUSHKIT_SERVICE_LABEL"))
 
 
+VERSIONS = os.path.join(HOME, "versions")                # the last few releases, for `shushkit rollback`
+_RELEASE_FILES = ("shushkit-gateway.py", "shushkit-mask.py", "shushkit-mcp.py", "names.txt", "mask-rules.json", "lang")
+KEEP_VERSIONS = 4
+
+
+def _release_of(d):
+    """(version, generation) of the gateway in a folder, read from the file (not this running copy)."""
+    try:
+        with open(os.path.join(d, "shushkit-gateway.py"), encoding="utf-8") as f:
+            src = f.read()
+    except OSError:
+        return None, None
+    import re as _re
+    g = _re.search(r"^GENERATION = (\d+)", src, _re.M)
+    v = _re.search(r'^VERSION = "([\w.+-]+)"', src, _re.M)
+    return (v.group(1) if v else None), (int(g.group(1)) if g else None)
+
+
+def _tree_sig(d):
+    out = []
+    for fn in _RELEASE_FILES:
+        q = os.path.join(d, fn)
+        if os.path.isdir(q):
+            for x in sorted(os.listdir(q)):
+                with open(os.path.join(q, x), "rb") as f:
+                    out.append((fn + "/" + x, hashlib.sha256(f.read()).hexdigest()))
+        elif os.path.exists(q):
+            with open(q, "rb") as f:
+                out.append((fn, hashlib.sha256(f.read()).hexdigest()))
+    return out
+
+
+def archive_release(src=None):
+    """Keep a copy of the release in ~/.shushkit/cli, so going back to it needs no network. Only the last
+    KEEP_VERSIONS are kept. Quiet; returns the version saved, or None."""
+    src = src or os.path.join(HOME, "cli")
+    ver, gen = _release_of(src)
+    if not ver or gen is None:
+        return None                                      # a release from before versions were kept
+    dst = os.path.join(VERSIONS, ver)
+    try:
+        if os.path.isdir(dst) and _tree_sig(dst) == _tree_sig(src):
+            return ver
+        tmp = dst + f".tmp{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, mode=0o700)
+        for fn in _RELEASE_FILES:
+            q = os.path.join(src, fn)
+            if os.path.isdir(q):
+                shutil.copytree(q, os.path.join(tmp, fn))
+            elif os.path.exists(q):
+                shutil.copy2(q, os.path.join(tmp, fn))
+        with open(os.path.join(tmp, "release.json"), "w") as f:
+            json.dump({"version": ver, "generation": gen, "saved": int(time.time())}, f)
+        if _release_of(tmp) != (ver, gen):
+            raise OSError("copy changed while saving")
+        shutil.rmtree(dst, ignore_errors=True)
+        os.replace(tmp, dst)
+        kept = sorted((x for x in os.listdir(VERSIONS) if os.path.isfile(os.path.join(VERSIONS, x, "release.json"))),
+                      key=lambda x: os.path.getmtime(os.path.join(VERSIONS, x, "release.json")))
+        for old in kept[:-KEEP_VERSIONS]:
+            if old != ver:
+                shutil.rmtree(os.path.join(VERSIONS, old), ignore_errors=True)
+        return ver
+    except OSError:
+        shutil.rmtree(dst + f".tmp{os.getpid()}", ignore_errors=True)
+        return None
+
+
 def supervise():
     """Run by launchd. Keeps one gateway answering, and moves it to a new release once ~/.shushkit/cli
     has changed and settled. When this file itself changes it exits, and launchd starts the new one."""
@@ -1515,21 +1685,29 @@ def supervise():
         _log("service started")
     with open(mark, "w") as f:
         f.write(str(os.getpid()))
+    archive_release()
     acted, last, misses = None, None, 0
-    reqs, quiet_since, next_look = None, time.time(), 0
+    next_look, rk = time.time() + 120, None
     while True:
-        if time.time() >= next_look:                     # the daily recheck, when idle
+        if rk is not None and rk[0].poll() is not None:
+            if rk[0].returncode:
+                _log(f"recheck: ended with code {rk[0].returncode}")
+            rk = None
+        elif rk is not None and time.time() - rk[1] > 3600:
+            _log("recheck: still running after an hour, stopped")
+            rk[0].kill()
+            rk = None
+        if rk is None and time.time() >= next_look:      # the daily recheck, in the background
             next_look = time.time() + 300
-            st_ = status(timeout=2) or {}
-            if st_.get("requests") != reqs:
-                reqs, quiet_since = st_.get("requests"), time.time()
-            if _recheck_due(_recheck_state().get("last"), time.time(), time.time() - quiet_since, os.getloadavg()[0]):
+            if _recheck_due(_recheck_state().get("last"), time.time()):
                 try:
                     with open(os.path.join(HOME, "gateway.log"), "a") as log:
-                        subprocess.run(["nice", "-n", "19", sys.executable, me, "recheck"], stdin=subprocess.DEVNULL,
-                                       stdout=log, stderr=log, timeout=1800)
-                except (OSError, subprocess.SubprocessError) as e:
+                        rk = (subprocess.Popen(_background([sys.executable, me, "recheck"]), stdin=subprocess.DEVNULL,
+                                               stdout=log, stderr=log, cwd=os.path.expanduser("~")), time.time())
+                    _log("recheck: started (background priority)")
+                except OSError as e:
                     _log(f"recheck: {type(e).__name__}")
+                    next_look = time.time() + 3600
         try:
             if os.stat(me).st_mtime_ns != mine:
                 _log("service updated: restarting")
@@ -1543,6 +1721,8 @@ def supervise():
         misses = misses + 1 if state == "gone" else 0    # slow is not gone: a busy machine must not cost it
         down = misses >= 2 and _in_use()
         changed = sig != acted and sig == last           # changed, and not still being copied
+        if changed:
+            archive_release()                            # the release just copied in, kept for a rollback
         if down or changed:
             if down:
                 _log("gateway not accepting connections: starting it")
@@ -2079,9 +2259,19 @@ def _promoted_matcher(mapping):
     return MS.re.compile(r"(?<![\w@.])(?:" + "|".join(MS.re.escape(v) for v in vals) + r")(?![\w@])")
 
 
-def _recheck_due(last, now, idle, load):
-    """Once a day, when the gateway has had no request for 10 minutes and the machine isn't busy."""
-    return (last is None or now - last >= 20 * 3600) and idle >= 600 and load < 8
+def _recheck_due(last, now, idle=None, load=None):
+    """Once a day. It used to wait for 10 quiet minutes at a low load, which a machine where agents work all
+    day never has, so it never ran. It now runs at background priority (macOS gives it only spare CPU and
+    disk) and touches nothing a request waits for."""
+    return last is None or now - last >= 20 * 3600
+
+
+def _background(cmd):
+    """A command line that runs at the lowest priority: background QoS on macOS, nice 19 everywhere."""
+    pre = ["nice", "-n", "19"]
+    if sys.platform == "darwin" and os.path.exists("/usr/sbin/taskpolicy"):
+        pre = ["/usr/sbin/taskpolicy", "-b"] + pre
+    return pre + cmd
 
 
 def recheck():
@@ -2149,9 +2339,11 @@ def recheck():
         with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
             json.dump(st, f, ensure_ascii=False)
         os.replace(tmp, RECHECK)
-        fd = os.open(SUMMARY_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"t": res["t"], "recheck": res}) + "\n")
+        with open(SUMMARY_LOG + ".lock", "w") as slock:
+            fcntl.flock(slock, fcntl.LOCK_EX)             # the summary may be trimming that file right now
+            fd = os.open(SUMMARY_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": res["t"], "recheck": res}) + "\n")
         _log(f"recheck: {res['requests']} request(s), {res['found']} value(s) found in the clear, {res['promoted']} now masked")
         return res
 
@@ -2684,7 +2876,7 @@ def report_data(days=7, since=None, until=None):
         by_kind[kd] = by_kind.get(kd, 0) + 1
     blocked = {}
     for x in _read_jsonl(BLOCKED):
-        if start <= (x.get("t") or 0) < end:
+        if x.get("session") and start <= (x.get("t") or 0) < end:
             blocked[x.get("kind") or "?"] = blocked.get(x.get("kind") or "?", 0) + 1
     caught_all = _read_jsonl(CAUGHT)
     req = [x for x in inp if not x.get("mcp")]
