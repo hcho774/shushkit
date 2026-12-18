@@ -254,6 +254,7 @@ See the [plugin README](plugin/shushkit/README.md) for every option.
 
 - **Fields**, by the words in their name, in any format: `customer="…"`, JSON, YAML, and field names in other languages (Korean, Japanese, Chinese, Spanish, French, German, Portuguese, Italian: `core/lang/*.json`, one file per language).
 - **Tables** (mysql, psql, CSV, TSV), by column header. Text columns it doesn't know are masked.
+- **SQL `INSERT … (columns) VALUES (…)`**, by the column list, on one line or with rows on the lines after it. Only columns named for personal data are masked; a bare `name` column only when the row is about a person.
 - **Patterns**: emails, phones, cards (checksum-verified), SSNs, IPs, street addresses, API keys, JWTs.
 - **Names in plain text**: a first name next to a surname, from a bundled dictionary. No ML model.
 

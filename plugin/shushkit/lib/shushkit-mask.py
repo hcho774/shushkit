@@ -778,11 +778,11 @@ _CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
 
 class State:
     """What the masker remembers from one line to the next: an open table, a key waiting for its value."""
-    __slots__ = ("pending", "delim", "cols", "md", "code", "envrun", "held")
+    __slots__ = ("pending", "delim", "cols", "md", "code", "envrun", "held", "sql")
 
     def __init__(self):
         self.pending, self.delim, self.cols, self.md, self.code, self.envrun = "", "", None, False, False, 0
-        self.held = []
+        self.held, self.sql = [], None
 
 
 def _cells(text, d):
@@ -851,6 +851,93 @@ def _table_spans(text, state):
             if _is_header(text, cells) and not (d == "," and re.search(r", ", text)):
                 return _open(text, cells, d, state)
     return [], False
+
+
+_SQL_INSERT = re.compile(r"(?i)\b(?:insert|replace)\s+(?:(?:ignore|or\s+\w+)\s+)?into\s+[`\"\[]?[\w.$]+[`\"\]]?\s*"
+                         r"\(([^()]{1,4000})\)\s*values\s*")
+
+
+def _sql_tuple(text, p):
+    """The values of one (…) row of an INSERT starting at text[p] == "(": [(start, end)] (inside the quotes for
+    a string) and where the row ends; (None, p) if it isn't one."""
+    vals, i, n = [], p + 1, len(text)
+    while i < n:
+        while i < n and text[i] in " \t":
+            i += 1
+        if i < n and text[i] in "'\"":
+            q, j = text[i], i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == q:
+                    if j + 1 < n and text[j + 1] == q:   # '' inside a string
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None, p
+            vals.append((i + 1, j))
+            i = j + 1
+        else:                                            # a number, NULL, a function call
+            j, depth = i, 0
+            while j < n and (depth or text[j] not in ",)"):
+                depth += {"(": 1, ")": -1}.get(text[j], 0)
+                j += 1
+            vals.append((i, i))                          # never masked by column: patterns still see it
+            i = j
+        while i < n and text[i] in " \t":
+            i += 1
+        if i < n and text[i] == ",":
+            i += 1
+            continue
+        if i < n and text[i] == ")":
+            return vals, i + 1
+        return None, p
+    return None, p
+
+
+def _sql_spans(text, state=None):
+    """INSERT INTO t (name, email, …) VALUES ('…', '…'), (…): the column list names each value the way a header
+    names the cells of a table. Only columns named for such data are masked (an INSERT is written by someone:
+    unknown columns such as status or notes stay readable, as in a table someone wrote). Rows continued on
+    the next lines keep the columns of their INSERT."""
+    out, p, kinds = [], 0, None
+    if state is not None and state.sql is not None:
+        m = re.match(r"\s*(?=\()", text)
+        if m:
+            kinds, p = state.sql, m.end()
+        else:
+            state.sql = None
+    if kinds is None:
+        if "values" not in text.lower() and "VALUES" not in text:
+            return out
+        m = _SQL_INSERT.search(text)
+        if not m:
+            return out
+        cols = [c.strip().strip("`\"[] ") for c in m.group(1).split(",")]
+        personal = any(_is_personal(c) for c in cols)    # name next to phone or email: a person's name
+        kinds = [(c, k, personal) if k and _kind_on(k) else None for c, k in ((c, _col_kind(c)) for c in cols)]
+        p = m.end()
+        if not any(kinds):
+            return out
+    while p < len(text) and text[p] == "(":
+        vals, q = _sql_tuple(text, p)
+        if vals is None:
+            break
+        if len(vals) == len(kinds):
+            out += [(a, b) for (a, b), k in zip(vals, kinds)
+                    if k and b > a and not _PLAIN_VAL.match(text[a:b]) and not _skip_value(k[0], k[1], text[a:b], True, k[2])]
+        p = q
+        m = re.match(r"\s*,\s*", text[p:])
+        if not m:
+            break
+        p += m.end()
+    if state is not None:
+        rest = text[p:].strip()
+        state.sql = kinds if not rest.endswith(";") and (p >= len(text) or not rest or text.rstrip().endswith(",")) else None
+    return out
 
 
 def _is_header(text, cells):
@@ -1116,6 +1203,7 @@ def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None
     spans, in_table = _table_spans(scan, state) if state is not None else ([], False)
     if not (in_table and state.cols is not None and not spans):
         spans += _field_spans(scan, state)
+    spans += _sql_spans(scan, state)
     spans += _plain_spans(scan)
     spans += _encoded_spans(scan)
     for r in mask_res:                            # user patterns + strict
