@@ -146,6 +146,8 @@ TOKEN_NOTE = ("Personal data in this conversation is replaced, before it reaches
               "exactly as it appears, in replies and in file edits; the user sees the real value on their screen. Don't "
               "point out that it is masked, don't ask for the original and don't try to recover it.")
 # never text to mask: identifiers, protocol fields, and what the API itself signed or encrypted
+_COMMON_USERS = set("admin administrator user users root dev developer test guest ubuntu ec2-user mac macbook "
+                    "owner home default local shared public work office".split())
 _RAW_KEYS = {"type", "id", "tool_use_id", "name", "tool_name", "signature", "cache_control", "media_type", "role",
              "encrypted_content", "encrypted_index", "file_id", "citations", "output_config", "caller"}
 _OA_RAW = {"call_id", "status", "model", "detail", "format", "file_id", "image_url_detail", "annotations", "logprobs"}
@@ -200,6 +202,7 @@ class Masker:
         self.rev = MS.current({self.mapping[t]: t for (t,) in self.db.execute("select tok from known") if t in self.mapping})
         self.db.commit()
         self.hot = {}
+        self._user_setup()
         self.fresh = {}                                  # memo key -> how many values were known when checked
 
     # one piece of text -> always the same masked text
@@ -221,6 +224,54 @@ class Masker:
         self.hot[k] = v
         self.db.execute("insert or replace into memo values (?,?,?)", (k, v, int(time.time())))
 
+    # ── mask_username (off by default): the home folder and login name, masked out, put back for tools ──
+    def _username_words(self, user):
+        """The bare username is masked only if it can't be an ordinary word (admin, dev, test, mac...)."""
+        if len(user) < 4 or user.lower() in _dictionary() or user.lower() in _COMMON_USERS:
+            return []
+        return [user]
+
+    def _user_setup(self):
+        self.user_on = bool(self.cfg.get("mask_username"))
+        self.user_tok, self.user_rx = None, None
+        if not self.user_on:
+            return
+        import getpass
+        home = os.path.realpath(os.path.expanduser("~"))
+        user = os.path.basename(home) or getpass.getuser()
+        if not user:
+            self.user_on = False
+            return
+        self.user, self.user_tok = user, MS._digest(user)
+        self.mapping[self.user_tok] = user           # so the screen and `shushkit show` can show it
+        alts = [r"(?<=/Users/)", r"(?<=/home/)", r"(?<=\\Users\\)"]
+        pat = "|".join(a + MS.re.escape(user) + r"(?![\w.-])" for a in alts)
+        words = self._username_words(user)
+        if words:
+            pat += "|" + r"(?<![\w.@/-])" + MS.re.escape(user) + r"(?![\w-])"
+        self.user_rx = MS.re.compile(pat)
+        dirs = os.path.dirname(home)                     # a home folder somewhere else (/var/folders/.../zorbquill)
+        if dirs not in ("/Users", "/home"):
+            self.user_rx = MS.re.compile(pat + "|" + r"(?<=" + MS.re.escape(dirs + os.sep) + r")" + MS.re.escape(user) + r"(?![\w.-])")
+
+    def username_token(self):
+        return self.user_tok
+
+    def mask_username(self, t):
+        return self.user_rx.sub(self.user_tok, t) if self.user_on and isinstance(t, str) and self.user in t else t
+
+    def restore_username(self, obj):
+        """Tool arguments from the model: the username token back to the real name, at any depth."""
+        if not self.user_on:
+            return obj
+        if isinstance(obj, str):                         # as written, and as written inside a JSON string
+            return obj.replace(self.user_tok, self.user).replace(json.dumps(self.user_tok)[1:-1], self.user)
+        if isinstance(obj, list):
+            return [self.restore_username(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: self.restore_username(v) for k, v in obj.items()}
+        return obj
+
     def text(self, t):
         if not t or not t.strip():
             return t
@@ -229,6 +280,7 @@ class Masker:
         if got is None:
             before, known = len(self.mapping), len(self.rev)
             got = MS.mask_auto(t, self.mapping, self.rev, self.mask_res, self.keep_res)
+            got = self.mask_username(got)
             got, n = self._last_check(got)
             self.masked_values += len(self.mapping) - before
             if len(self.rev) > known:
@@ -697,7 +749,8 @@ class Reply:
             return raw
         if t == "content_block_start":
             b = ev.get("content_block") or {}
-            self.blocks[i] = [b, [], [] if b.get("type") == "tool_use" and b.get("name") in _FILE_TOOLS else None]
+            hold = b.get("type") == "tool_use" and (b.get("name") in _FILE_TOOLS or getattr(self.m, "user_on", False))
+            self.blocks[i] = [b, [], [] if hold else None]
         elif t == "content_block_delta" and i in self.blocks:
             d = ev.get("delta") or {}
             b, parts, held = self.blocks[i]
@@ -729,6 +782,7 @@ class Reply:
             except ValueError:
                 return None
             new = self.m.restore_args(b.get("name"), args)
+            new = self.m.restore_username(new)
             if new != args:
                 self.m.remember_model("id", b.get("id"), json.dumps(args, ensure_ascii=False))
                 return new
@@ -1228,7 +1282,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 33
+GENERATION = 34
 
 
 def _keep(st):

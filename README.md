@@ -174,6 +174,22 @@ user can't change: email them to someone else, append them to a repository you p
 refuses force-pushes, or to write-once storage. Then a rewrite shows up as a checkpoint that doesn't match.
 Shushkit doesn't do this for you.
 
+## Your username in paths (off by default)
+
+With `"mask_username": true` in `~/.shushkit/config.json`, Claude Code's requests carry a token instead of your
+login name in your home folder's path (`/Users/<token>/...`), and instead of the bare name too unless it is an
+ordinary word (admin, dev, test...). When the model calls a tool, the gateway puts the real name back into the
+arguments before Claude Code runs it, and next turn resends the call as the model wrote it, so the model only
+ever sees the token. What it doesn't do or can break:
+- **Codex**: not covered; its requests keep the name (its replies pass through unchanged, so there is no safe
+  place to put the name back).
+- Text the model writes for you to copy (a command in its answer) shows the token; Claude Code's screen hook
+  shows the real path, a copy from elsewhere may not.
+- Your name elsewhere is not this setting: a GitHub username, a git author line, an email. Those are masked by
+  the usual rules (level 4 masks your git name).
+- Turning it on or off changes the system prompt once, so the next request isn't served from the prompt cache.
+- A file or MCP server that receives the real path gets the real path; only the model doesn't.
+
 ## Use
 
 ```bash
