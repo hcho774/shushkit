@@ -658,10 +658,7 @@ def _append(path, obj, limit, lines=None):
             os.close(fd)
         if size > limit:                                 # keep the newer half
             if path == SENT:
-                try:
-                    summarize()                          # what is about to go is kept as counts
-                except Exception as e:
-                    sys.stderr.write(f"[shushkit] summary: {type(e).__name__}\n")
+                _summarize_apart()                       # what is about to go is kept as counts
             with open(path, "rb") as f:
                 f.seek(size - limit // 2)
                 tail = f.read().split(b"\n", 1)[-1]
@@ -1282,7 +1279,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 34
+GENERATION = 35
 
 
 def _keep(st):
@@ -2528,15 +2525,25 @@ def summarize():
         return len(todo)
 
 
+def _summarize_apart(timeout=600):
+    """Write the summary in a separate, low-priority process: a big pass is CPU-bound Python and, inside the
+    gateway, would hold up requests while it runs."""
+    try:
+        r = subprocess.run(["nice", "-n", "15", sys.executable, os.path.realpath(__file__), "summarize"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout)
+        if r.returncode:
+            _log("summary: " + (r.stderr.strip().splitlines() or ["failed"])[-1][:200])
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(f"summary: {type(e).__name__}")
+
+
 def _summary_loop():
-    wait = 30                                            # soon after start, then every five minutes
+    wait = float(os.environ.get("SHUSHKIT_SUMMARY_FIRST") or 30)   # soon after start, then every five minutes
     while True:
         time.sleep(wait)
         wait = 300
-        try:
-            summarize()
-        except Exception as e:                           # never let it touch the traffic
-            sys.stderr.write(f"[shushkit] summary: {type(e).__name__}\n")
+        _summarize_apart()
 
 
 def report_data(days=7, since=None, until=None):
@@ -3329,6 +3336,8 @@ def main():
             print("Opened the report in the browser." if _open(show_html(n or 20)) else f"Report written to {REPORT}")
         else:
             show(n or 3)
+    elif cmd == "summarize":                            # run by the gateway, in its own process
+        summarize()
     elif cmd == "verify":
         v = chain_verify()
         if not v["count"] and v["ok"]:
