@@ -159,6 +159,18 @@ lines = [x for x in log().splitlines() if "connection closed by the client" in x
 check("a hang-up is logged with time, kind, stage and duration",
       lines and lines[-1][:4].isdigit() and "(claude, waiting for the model, after " in lines[-1], lines[-1:] or log()[-400:])
 
+# 3b) a kept-alive connection the client closes after its request was answered is not a failure
+n0 = log().count("connection")
+c = socket.create_connection(("127.0.0.1", PORT))
+c.sendall(f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+          f"Content-Length: {len(BODY)}\r\n\r\n{BODY}".encode())
+time.sleep(1.0)
+c.recv(65536)
+c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+c.close()
+time.sleep(0.5)
+check("an idle kept-alive connection closed by the client isn't logged", log().count("connection") == n0, log()[-300:])
+
 # 4) trimming sent.jsonl doesn't hold up the request that crosses the limit
 slow = threading.Event()
 GW._summarize_apart = lambda timeout=600: (time.sleep(3), slow.set())

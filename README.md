@@ -288,14 +288,19 @@ on `127.0.0.1` only, and refuses a request it can't mask instead of sending it.
 - **It doesn't cover tools that route requests through their own servers**, such as Cursor, beyond the logs
   and MCP servers you wrap yourself.
 - **It is not a sandbox.** The hook reads a command before it runs. It follows variables set earlier on the
-  same line, `$( )` that prints a path, and scripts in your workspace that the command runs. In code run inline
-  (`python3 - <<EOF`, `node -e`) it counts only what the code reads or runs, the same rule as for a script file,
-  so code that only mentions `.env` or `key` isn't stopped; `grep -c`, `-l` and `-q` print no contents and are
-  allowed on any file. It can't follow
-  a path read from a file at run time (`cat $(cat list.txt)`), a script written and run in the same command or
-  kept outside the workspace, or a program that builds the path in code. Shell and console history files
-  (`.zsh_history`, `.bash_history`, psql, python and others) are blocked like `.env` files, and a printed
-  environment (`env`, `export -p`) has its values masked.
+  same line, `$( )` that prints a path, names read from a small file (`cat $(cat list.txt)`, `xargs cat <
+  list.txt`, `cat list.txt | xargs cat`), files and scripts the same command writes before using them, scripts
+  in your workspace or a temp folder that the command runs, and paths written as literal pieces in code
+  (`'.e' + 'nv'`). In code run inline (`python3 - <<EOF`, `node -e`) it counts only what the code reads or
+  runs, the same rule as for a script file, so code that only mentions `.env` or `key` isn't stopped; `grep -c`,
+  `-l` and `-q` print no contents and are allowed on any file. Shell and console history files (`.zsh_history`,
+  `.bash_history`, psql, python and others) are blocked like `.env` files, and so are `fc -l`, `fc -R` and
+  `history -r`; a printed environment (`env`, `export -p`) has its values masked. It can't follow a script
+  outside your workspace and temp folders (tools such as nvm name these files for good reasons), a path a
+  program computes (`chr(46) + 'env'`, a decoded string, a loop), or a list file written by an earlier command
+  and changed since. What such a command prints still goes through the masking of everything sent to the AI,
+  which hides secret-shaped values (keys, tokens, passwords in URLs, `NAME=value` lines of an env file) but not
+  a plain word that happens to be a password, nor commands and hostnames in a shell history.
 
 ## Develop
 

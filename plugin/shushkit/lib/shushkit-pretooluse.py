@@ -197,6 +197,9 @@ _SUBST = re.compile(r"\$\(([^()]*(?:\([^()]*\)[^()]*)*)\)|`([^`]*)`")
 _PATHISH = re.compile(r"[~\w./*?\[\]{},-]*[./][\w./*?\[\]{},-]+|[\w-]+")
 
 
+_EXPANDED = [0]                                  # brace expansions in this command
+
+
 def _expand(word, cwd):
     """The paths a shell word may stand for: ~ and $HOME, {a,b}, globs, and cwd-relative names."""
     if re.fullmatch(r"\$\{?HISTFILE\}?", word):     # the shell's history file, whatever it is called
@@ -204,9 +207,12 @@ def _expand(word, cwd):
     w = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", os.path.expanduser("~"), word)
     if not re.search(r"[./*?\[{]", w) and not os.path.exists(os.path.join(cwd, w)):
         return []                                # `kubectl get secrets`: a word, not a file
-    m = re.search(r"\{([^{}]*,[^{}]*)\}", w)
+    m = re.search(r"\{([\w.*/~-]*,[\w.*/~,-]*)\}", w)   # {.env,.env.local}: shell braces, not code ({"a":1,"b":2})
     if m:
-        return [p for alt in m.group(1).split(",") for p in _expand(w[:m.start()] + alt + w[m.end():], cwd)]
+        _EXPANDED[0] += 1
+        if _EXPANDED[0] > 2000:                  # a word that expands without end: stop, don't stall the tool call
+            return []
+        return [p for alt in m.group(1).split(",")[:50] for p in _expand(w[:m.start()] + alt + w[m.end():], cwd)]
     full = w if os.path.isabs(w) else os.path.join(cwd, w)
     out = [w, full]
     if re.search(r"[*?\[]", w):
@@ -222,6 +228,60 @@ _ASSIGN = re.compile(r"(?:^|[;&|(\s])(?:export\s+|local\s+|readonly\s+|declare\s
                      r"(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
 _FOR = re.compile(r"\bfor\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*?)\s*(?:;|\n)\s*do\b")
 _PRINTS = set("echo printf ls find fd realpath readlink dirname basename printenv".split())
+
+
+_WRITTEN = {}                                     # path -> text this command writes into it before using it
+_TEMP_DIRS = tuple(os.path.realpath(d) + os.sep for d in {"/tmp", "/private/tmp", "/var/folders", os.environ.get("TMPDIR") or "/tmp"})
+
+
+def _note_writes(cmd, cwd):
+    """`cat > f <<EOF … EOF`, `echo … > f`, `printf … > f`, `tee f <<EOF`: what a file will hold when a later
+    part of the same command runs or reads it, which the file on disk can't say yet."""
+    for m in _HEREDOC.finditer(cmd):
+        head = cmd[cmd.rfind("\n", 0, m.start()) + 1:m.start()] + " " + m.group(3)
+        c = re.search(r"(?:^|[;&|]\s*)(cat|tee)\b(.*)$", head)
+        if not c:
+            continue
+        r = re.search(r">>?\s*([^\s;&|<>]+)", c.group(2))
+        t = re.search(r"(?:^|\s)(?!-)([^\s;&|<>]+)", c.group(2)) if c.group(1) == "tee" else None
+        dst = r.group(1) if r else t.group(1) if t else None
+        if dst:
+            _WRITTEN[_abs(dst, cwd)] = _WRITTEN.get(_abs(dst, cwd), "") + m.group(4) + "\n"
+    flat = _HEREDOC.sub("", cmd)
+    # possessive: the alternatives can't overlap or give back, so a line without a redirect costs one pass
+    for m in re.finditer(r"(?:^|[;&|(]\s*)(echo|printf)\s++((?:'[^']*+'|\"[^\"]*+\"|[^;&|<>\n'\"])*+)(>>?)\s*+([^\s;&|<>]+)", flat, re.M):
+        try:
+            words = shlex.split(m.group(2))
+        except ValueError:
+            continue
+        text = (" ".join(words) + "\n").replace("\\n", "\n") if m.group(1) == "echo" else \
+            (words[0] if words else "").replace("\\n", "\n")
+        key = _abs(m.group(4), cwd)
+        _WRITTEN[key] = (_WRITTEN.get(key, "") if m.group(3) == ">>" else "") + text
+
+
+def _abs(path, cwd):
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(path.strip("\"'"))))
+
+
+def _file_text(path, cwd, sec, limit=64 * 1024):
+    """What a file the command reads names or code from holds: as this command writes it, or from disk if it is
+    small and isn't a secret itself (then the command is refused for that anyway)."""
+    full = _abs(path, cwd)
+    if full in _WRITTEN:
+        return _WRITTEN[full]
+    if sec(path) or sec(full) or not os.path.isfile(full):
+        return None
+    try:
+        if os.path.getsize(full) > limit:
+            return None
+        with open(full, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+_READS_NAMES = set("cat head tail".split())
 
 
 def _substitute(cmd, cwd, sec):
@@ -240,13 +300,24 @@ def _substitute(cmd, cwd, sec):
             break
         out = new
 
+    dq = [m.span() for m in re.finditer(r'"(?:[^"\\]|\\.)*"', re.sub(r"'[^']*'", lambda q: "_" * len(q.group()), out))]
+
     def printed(m):
         inner = (m.group(1) or m.group(2) or "").strip()
         words = inner.split()
         if words and os.path.basename(words[0]) in _PRINTS:
             return " ".join(w for w in words[1:] if not w.startswith("-"))
+        files = [w for w in words[1:] if not w.startswith("-") and not w.isdigit()] if words and \
+            os.path.basename(words[0]) in _READS_NAMES else words[1:2] if words[:1] == ["<"] else []
+        if any(a < m.start() < b for a, b in dq):
+            files = []                           # "$(cat spec.md)": one piece of text, not a list of names
+        if files:                                # cat $(cat list.txt): the names that file holds
+            texts = [_file_text(f, cwd, sec) for f in files[:4]]
+            if all(t is not None for t in texts):
+                return " ".join(" ".join(shlex.quote(w) for w in t.split()[:200]) for t in texts)
         return m.group(0)
-    return _SUBST.sub(printed, out)
+    quoted = [m.span() for m in re.finditer(r"'[^']*'", out)]   # the shell runs no $( ) inside single quotes
+    return _SUBST.sub(lambda m: m.group(0) if any(a <= m.start() < b for a, b in quoted) else printed(m), out)
 
 
 # in a script file, a path counts only where it is handed to a read: a test or a scanner names paths as text
@@ -285,7 +356,13 @@ def _read_args(text):
             lit = [re.fullmatch(r"""["']([^"']*)["']""", x) for x in pieces]
             path = "/".join(l.group(1) if l else "x" for l in lit)
             return '"' + path + '"'
-        out.append(re.sub(r"(?:os\.)?path\.join\(((?:[^()]|\([^()]*\))*)\)", joined, args))
+        args = re.sub(r"(?:os\.)?path\.join\(((?:[^()]|\([^()]*\))*)\)", joined, args)
+        for _ in range(8):                       # '.e' + 'nv' and '.e' 'nv': one string
+            new = re.sub(r"""(["'])([^"'\n]*)\1\s*\+?\s*(["'])([^"'\n]*)\3""", lambda q: '"' + q.group(2) + q.group(4) + '"', args)
+            if new == args:
+                break
+            args = new
+        out.append(args)
     return "\n".join(out)
 
 
@@ -326,16 +403,23 @@ def _script_of(name, args, cwd):
     if not cand:
         return None
     path = os.path.realpath(os.path.join(cwd, os.path.expanduser(cand)))
-    roots = [os.path.realpath(r) for r in (cwd, os.environ.get("CLAUDE_PROJECT_DIR") or cwd)]
-    if not any(path == r or path.startswith(r + os.sep) for r in roots) or not os.path.isfile(path):
-        return None
-    try:
-        if os.path.getsize(path) > 256 * 1024:
+    written = _WRITTEN.get(_abs(cand, cwd))
+    if written is not None:                      # cat > run.sh <<EOF … EOF; bash run.sh
+        text = written
+    else:
+        roots = [os.path.realpath(r) for r in (cwd, os.environ.get("CLAUDE_PROJECT_DIR") or cwd)]
+        # the workspace, and temp folders where scripts written for the moment go; not tools installed
+        # elsewhere (nvm.sh and alike name such files for good reasons)
+        temp = path.startswith(_TEMP_DIRS) and not path.startswith(os.path.realpath(os.path.expanduser("~")) + os.sep)
+        if not (any(path == r or path.startswith(r + os.sep) for r in roots) or temp) or not os.path.isfile(path):
             return None
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except OSError:
-        return None
+        try:
+            if os.path.getsize(path) > 256 * 1024:
+                return None
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return None
     if shell is None:
         first = text.split("\n", 1)[0]
         shell = not re.search(r"python|node|ruby|perl|php|deno|bun", first) and not path.endswith((".py", ".js", ".rb"))
@@ -346,6 +430,10 @@ def _secret_in_command(cmd, cwd, sec, depth=0):
     """Return the secret path a shell command would reveal, or None."""
     if depth > 4:
         return None
+    if depth == 0:
+        _WRITTEN.clear()
+        _EXPANDED[0] = 0
+        _note_writes(cmd, cwd)
     if depth == 0 and ("$" in cmd or "`" in cmd):
         sub = _substitute(cmd, cwd, sec)
         if sub != cmd:
@@ -384,7 +472,7 @@ def _secret_in_command(cmd, cwd, sec, depth=0):
         toks = list(lex)
     except ValueError:                           # unbalanced quotes: fall back to a plain word scan
         return next((w for w in _PATHISH.findall(flat) if any(sec(p) for p in _expand(w, cwd))), None)
-    seg, listed, sourced = [], None, None
+    seg, listed, sourced, fed = [], None, None, None
     for t in toks + [";"]:
         if not t or t.strip("();|&"):
             seg.append(t)
@@ -397,6 +485,18 @@ def _secret_in_command(cmd, cwd, sec, depth=0):
         named = next((w for w in words[1:] if any(sec(p) for p in _expand(w, cwd)) or _glob_hits_env(w)), None)
         if listed and "xargs" in seg and not set(words[:1]) & _HARMLESS:
             return listed                        # ls .env* | xargs cat
+        if "xargs" in seg and words and words[0] not in _HARMLESS and not (
+                words[0] in ("grep", "egrep", "fgrep", "rg") and _quiet_grep(words[1:])):
+            src = fed if fed else None           # cat list.txt | xargs cat
+            for i, w in enumerate(seg[:-1]):
+                if w == "<" or (w == "-a" and seg.index("xargs") < i):
+                    src = [seg[i + 1]]           # xargs cat < list.txt, xargs -a list.txt cat
+            for f in src or []:
+                ft = _file_text(f, cwd, sec)
+                hit = ft and next((n for n in ft.split()[:500] if any(sec(p) for p in _expand(n, cwd))), None)
+                if hit:
+                    return hit
+        fed = [w for w in words[1:] if not w.startswith("-")] if t.strip() == "|" and name in _READS_NAMES else None
         listed = named if t.strip() == "|" and name in ("ls", "find", "fd", "echo", "printf") else None
         if name in ("source", ".") and named:
             sourced = named
@@ -487,6 +587,10 @@ def _segment(seg, cwd, sec, depth):
                        else _secret_in_inline(args[k + 1], cwd, sec, depth))
                 if hit:
                     return hit
+    if name == "fc" and any(re.match(r"-\w*[lR]", a) for a in args):
+        return "fc " + " ".join(args)           # fc -l / fc -R: the shell's history, by another door
+    if name == "history" and any(re.match(r"-\w*[rn]", a) for a in args):
+        return "history " + " ".join(args)      # bash: history -r reads the history file
     if name in _HARMLESS:
         return None
     if name in ("grep", "egrep", "fgrep", "rg", "ag", "ack") and _quiet_grep(args):

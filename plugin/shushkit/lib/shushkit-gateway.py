@@ -1213,6 +1213,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one_request(self):
         """Counted from the first byte of a request to the last byte of its reply, so a gateway that is
         stepping down exits only when nothing is half answered (an idle kept-alive connection isn't)."""
+        self.t0, self.phase, self.kind, self.mask_s = time.time(), "idle", "?", None   # a kept-alive connection
         self.raw_requestline = self.rfile.readline(65537)
         if not self.raw_requestline:
             self.close_connection = True
@@ -1443,6 +1444,8 @@ class Server(http.server.ThreadingHTTPServer):
         h = _current.get(threading.get_ident())
         if h is None:
             return _log(f"connection error: {err}")
+        if h.phase == "idle":
+            return                                       # the client closed a kept-alive connection it no longer needs
         _log(f"connection closed by the client ({h.kind}, {h.phase}, after {time.time() - h.t0:.2f} s): {err}"
              if err in ("BrokenPipeError", "ConnectionResetError", "ConnectionAbortedError") else
              f"connection error ({h.kind}, {h.phase}, after {time.time() - h.t0:.2f} s): {err}")
@@ -1636,8 +1639,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 44
-VERSION = "0.24.0"                                       # the plugin's version: the same in plugin.json
+GENERATION = 45
+VERSION = "0.25.0"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
