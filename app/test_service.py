@@ -34,6 +34,12 @@ ENV = dict(os.environ, HOME=home, SHUSHKIT_PORT=str(PORT), SHUSHKIT_SERVICE_LABE
 ENV.pop("ANTHROPIC_BASE_URL", None)
 ENV.pop("CLAUDE_CONFIG_DIR", None)
 ENV.pop("SHUSHKIT_NO_SERVICE", None)
+FRONT = bool(os.environ.get("FRONT"))                    # FRONT=1: the same with the front on (0.26.0)
+if FRONT:
+    os.makedirs(os.path.join(home, ".shushkit"), exist_ok=True)
+    with open(os.path.join(home, ".shushkit", "config.json"), "w") as f:
+        json.dump({"front": True}, f)
+    print("  (with the front on)")
 _p = _f = 0
 
 
@@ -87,6 +93,26 @@ try:
         raise SystemExit(1)
     check("the service started the gateway", p1)
 
+    if FRONT:
+        check("the front listens behind the gateway", wait(lambda: "front: listening" in
+              open(os.path.join(home, ".shushkit", "gateway.log")).read(), 15))
+    killed = []
+
+    def during_kill():
+        while not killed:
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)
+                c.request("GET", "/shushkit/status")
+                d = json.loads(c.getresponse().read())
+                during.append("front" if d.get("front") else "gateway")
+            except ConnectionRefusedError:
+                during.append("refused")
+            except (OSError, ValueError):
+                during.append("other")
+            time.sleep(0.02)
+    during = []
+    kt = threading.Thread(target=during_kill)
+    kt.start()
     os.kill(p1, 9)
     t = time.time()
     SLOW = 3 if os.getloadavg()[0] > 20 else 1               # a loaded machine: allow more time, and say so
@@ -95,6 +121,16 @@ try:
     p2 = wait(lambda: pid() if pid() not in (None, p1) else None, 10 * SLOW)
     check("a killed gateway is back within seconds", p2, time.time() - t)
     check(f"  …within {5 * SLOW} seconds", p2 and time.time() - t < 5 * SLOW, round(time.time() - t, 1))
+    time.sleep(0.5)
+    killed.append(1)
+    kt.join()
+    if FRONT:
+        check("with the front, nothing refused while the gateway was away", "refused" not in during,
+              (during.count("refused"), during.count("front"), during.count("gateway")))
+        check("  …the front answered meanwhile, the gateway again after", "front" in during and during[-1] == "gateway",
+              (during.count("front"), during[-3:]))
+    print(f"  killed gateway: {during.count('refused')} status checks refused, {during.count('front')} answered by "
+          f"the front, back after {round(time.time() - t, 1)} s")
 
     sv = supervisor()
     for x in sv:
@@ -155,6 +191,7 @@ try:
           not os.path.exists(os.path.join(home, "Library", "LaunchAgents", LABEL + ".plist")))
     log = open(os.path.join(home, ".shushkit", "gateway.log")).read()
     check("no tracebacks in the log", "Traceback" not in log, log[-800:])
+    check("the front never answered while a gateway ran", "was answering while a gateway runs" not in log)
 finally:
     subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
     subprocess.run(["pkill", "-f", home], capture_output=True)

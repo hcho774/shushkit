@@ -57,6 +57,7 @@ things, for example a name it doesn't know in plain prose. `/shushkit:show` show
 | `/shushkit:mcp protect` | other AI apps (Claude Desktop, Cursor, Windsurf, VS Code): their MCP servers — Slack, databases, drives — go through the masking proxy |
 | `/shushkit:codex on` | Codex (the CLI and the ChatGPT app) goes through the same gateway: its requests are masked too |
 | `/shushkit:rollback [version]` | back to a release kept on this computer, without stopping the gateway; `forward` returns |
+| `/shushkit:front on` / `off` | when the gateway isn't running, Claude Code is told so in about a second instead of retrying for 3 minutes (off by default) |
 
 Under each reply: `🔒 Shushkit level 3 · 12 value(s) masked in this conversation · ⛔ 2 read(s) of a
 private folder blocked`, or a warning when the session isn't protected.
@@ -218,6 +219,18 @@ one finishes what it was answering, so no request is refused or cut. The release
 and new sessions don't replace it) until `shushkit rollback forward`, which returns to the newest kept release.
 The `rollback` command always runs from the installed plugin, so it works even when the release you went back
 to is older than the command.
+
+## When the gateway isn't running (off by default)
+
+Shushkit fails closed: with the gateway stopped, nothing goes to the model. Without help, Claude Code then
+retries a refused connection for about 3 minutes before it shows an error. `shushkit front on` adds a small
+listener to the background service (macOS) that answers on the gateway's port only when no gateway is running:
+for the first 12 seconds of an outage it asks the client to retry, so a restart looks like a short delay; after
+that it answers with "Shushkit's gateway is not running, so nothing was sent to the AI", which Claude Code shows
+in under a second. It never forwards anything (it has no code that could). It starts listening only when no
+gateway runs and stays behind every gateway started after it: macOS hands a new connection to the socket that
+started listening last, so while a gateway runs, requests go straight to it. A killed gateway's next requests
+are answered at once, none refused. It costs a fraction of a percent of one CPU.
 
 ## MCP config files and the secrets in them
 

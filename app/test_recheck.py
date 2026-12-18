@@ -83,5 +83,21 @@ check("due when it never ran", due(None, now))
 bg = GW._background(["python3", "x", "recheck"])
 check("runs at the lowest priority", bg[-3:] == ["python3", "x", "recheck"] and "19" in bg and
       ("/usr/sbin/taskpolicy" in bg) == (sys.platform == "darwin" and os.path.exists("/usr/sbin/taskpolicy")), bg)
+# 0.26.0: a recheck while the gateway runs: what it promotes is masked from the next request on, in old texts too
+LATE = "Quorvathian"
+MS._tok(LATE, mp, rev)
+merged = {**json.load(open(m.map_path)), **mp}
+json.dump(merged, open(m.map_path, "w"))
+body = {"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": f"Earlier: {LATE} phoned twice"}]}
+out1 = json.dumps(m.request(json.loads(json.dumps(body))))
+check("(before the recheck: still sent as it is)", LATE in out1, out1)
+with open(os.path.join(SK, "sent.jsonl"), "a") as f:
+    f.write(json.dumps({"t": now - 10, "conv": "c3", "model": "m", "turn": 1,
+                        "blocks": [{"role": "tool result", "text": f"caller {LATE} again"}]}) + "\n")
+time.sleep(0.01)
+r3 = GW.recheck()
+check("(the recheck promotes it)", r3["promoted"] == 1, r3)
+out2 = json.dumps(m.request(json.loads(json.dumps(body))))
+check("recheck_mask on: the running gateway masks it from the next request, in an old text too", LATE not in out2, out2)
 print(f"\n{_p} passed, {_f} failed")
 raise SystemExit(1 if _f else 0)

@@ -46,6 +46,8 @@ wrote is sent back exactly as it wrote it.
 If something can't be masked the request is refused, never sent raw. Zero dependencies.
 """
 import base64
+import collections
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -61,6 +63,7 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -244,7 +247,65 @@ class _Ranked(MS.Learned):
         return out
 
 
+class _TurnLock:
+    """A reentrant lock that requests take turns on. Whoever holds it keeps it across its next texts for up to
+    SLICE seconds; after that, a request that is waiting goes first (in the order they came). So a small request
+    waits for slices of the others, not for their whole requests, and a busy request isn't handed back and forth
+    on every text (each hand-over costs a thread switch, slow when the machine is loaded)."""
+    SLICE = 0.05
+
+    def __init__(self):
+        self._c = threading.Condition(threading.Lock())
+        self._owner, self._depth, self._last, self._since = None, 0, None, 0.0
+        self._queue = collections.deque()
+
+    def acquire(self, blocking=True):
+        me = threading.get_ident()
+        with self._c:
+            if self._owner == me:
+                self._depth += 1
+                return True
+            now = time.monotonic()
+            if self._owner is None and (not self._queue or (self._last == me and now - self._since < self.SLICE)):
+                if self._last != me:
+                    self._since = now
+                self._owner, self._depth, self._last = me, 1, me
+                return True
+            if not blocking:
+                return False
+            self._queue.append(me)
+            try:
+                while self._owner is not None or self._queue[0] != me:
+                    self._c.wait()
+            except BaseException:
+                self._queue.remove(me)
+                self._c.notify_all()
+                raise
+            self._queue.popleft()
+            self._owner, self._depth, self._last, self._since = me, 1, me, time.monotonic()
+            return True
+
+    def release(self):
+        with self._c:
+            if self._owner != threading.get_ident():
+                raise RuntimeError("release of a lock not held")
+            self._depth -= 1
+            if not self._depth:
+                self._owner = None
+                if self._queue:
+                    self._c.notify_all()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *a):
+        self.release()
+
+
 class Masker:
+    WHOLE = True
+
     def __init__(self, cfg, path=None, identity=None):
         self.cfg = cfg
         self.level = cfg.get("level", "standard")
@@ -264,7 +325,13 @@ class Masker:
         self.seq, self.synced, self.top = {}, 0, None    # token -> rank, for the last check (see _Ranked)
         self.net = _Ranked(self.every, self._rank)
         self.promoted = _promoted_matcher(self.mapping) if cfg.get("recheck_mask") else None   # off by default
-        self.lock = threading.RLock()
+        self.recheck_seen = _mtime(RECHECK)
+        # The shared state (map, memo, database) is behind one lock, taken for one text at a time, never for a
+        # whole request: requests from different conversations take turns (see _TurnLock) instead of queueing
+        # behind each other's whole request. Reading and writing the map file happen outside it.
+        self.lock = _TurnLock()
+        self.book = threading.Lock()                     # what was sent, per conversation (record, _count)
+        self.save_lock = threading.Lock()                # one map write at a time
         self.pending, self.pend_lock, self.flushing = [], threading.Lock(), False   # the model's words, queued
         self.masked_values = self.images = self.caught = 0
         self.convs = {}
@@ -334,6 +401,14 @@ class Masker:
             old = hmac.new(MS._key(), (h.hexdigest() + rest).encode(), hashlib.sha256).digest()
             if old != self.salt:
                 self.db.execute("insert or ignore into salts values (?, ?, ?)", (old, saved, self.settings))
+
+    @contextlib.contextmanager
+    def _held(self):
+        """self.lock, and how long this request waited for it (timing.jsonl)."""
+        t = time.time()
+        with self.lock:
+            _work.wait = getattr(_work, "wait", 0) + time.time() - t
+            yield
 
     # one piece of text -> always the same masked text
     def _k(self, kind, text):
@@ -432,6 +507,10 @@ class Masker:
     def text(self, t):
         if not t or not t.strip():
             return t
+        with self._held():                               # one text at a time: memo, map and matcher change together
+            return self._text(t)
+
+    def _text(self, t):
         k = self._k("t", t)
         got = self._get(k)
         top = self._sync_seq()
@@ -525,19 +604,76 @@ class Masker:
             pos, n = e, n + 1
             _note_caught(tok)
         self.caught += n
+        _work.caught = getattr(_work, "caught", 0) + n
         return "".join(out) + t[pos:], n
 
     def refresh_map(self):
-        """Values the hooks and the MCP proxy masked since we last looked."""
+        """Values the hooks and the MCP proxy masked since we last looked. The file is read without the lock, and
+        only entries not known yet are looked at (the same result as loading it whole, a fraction of the work)."""
         now = _mtime(self.map_path)
         if now == self.map_seen:
             return
-        self.map_seen = now
-        mapping, every = MS._load_map(self.map_path)
-        for k, v in mapping.items():
-            self.mapping.setdefault(k, v)
-        for v, k in every.items():
-            self.every.setdefault(v, k)
+        try:
+            with open(self.map_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            raw = raw if isinstance(raw, dict) else {}
+        except (OSError, ValueError):
+            raw = {}
+        self._merge_map(raw, now)
+
+    def _merge_map(self, raw, now):
+        """Add what the map file holds: the same as merging all of it, but only entries that would change
+        something are looked at (a token's check costs a hash)."""
+        new = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)
+               and (k not in self.mapping or v not in self.every)}
+        every = {v: k for k, v in new.items() if any(MS._digest(v, i) == k for i in range(3))}
+        with self._held():
+            self.map_seen = now
+            for k, v in new.items():
+                self.mapping.setdefault(k, v)
+            for v, k in every.items():
+                self.every.setdefault(v, k)
+
+    def _finish(self):
+        """End of a request: what it learned to the database, and the map to disk before the request may leave
+        (no token may exist without its map entry). The map is written outside self.lock: other requests keep
+        masking meanwhile. A copy taken later holds everything an earlier one did (the map only grows), so a
+        write is skipped when a later copy is already on disk."""
+        self._let_go()
+        with self._held():
+            self.db.commit()
+            if not self.reversible or len(self.mapping) == self.saved:
+                return
+            snap = dict(self.mapping)
+        with self.save_lock:
+            if len(snap) > self.saved:
+                wrote = self._write_map(snap)
+                self.saved = len(snap)
+                if wrote:                                # what other maskers had written is known now too, and
+                    self._merge_map(*wrote)              # this write needn't be read back by the next request
+
+    def _write_map(self, snap):
+        """MS._save_map (merge into the file on disk under its lock, atomic replace, owner-only), returning what
+        it wrote and the file's time after: no other writer can come in between, they take the same lock."""
+        d = os.path.dirname(self.map_path) or "."
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            with open(self.map_path + ".lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    with open(self.map_path, encoding="utf-8") as f:
+                        disk = json.load(f)
+                    merged = {**disk, **snap} if isinstance(disk, dict) else dict(snap)
+                except (OSError, ValueError, TypeError):
+                    merged = dict(snap)
+                fd, tmp = tempfile.mkstemp(dir=d)        # mkstemp is 0600
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(merged, f)
+                os.replace(tmp, self.map_path)
+                return merged, _mtime(self.map_path)
+        except OSError as e:
+            sys.stderr.write(f"[shushkit] cannot save the unmask map: {e}\n")
+            return None
 
     def _count(self, session, out, caught):
         """For the line under the replies: what this conversation's latest request held."""
@@ -619,7 +755,7 @@ class Masker:
 
     def remember_model(self, kind, value, original="\0model"):
         """The model wrote this; send it back as is next time (`original`: what it wrote, if we changed it).
-        Called while a reply streams: it must not wait for a request being masked, so when the masker is busy
+        Called while a reply streams: it must not wait for a text being masked, so when the masker is busy
         it is queued, and written before the next request is masked (or by a helper as soon as it's free)."""
         with self.pend_lock:
             self.pending.append((self._mk(kind, value), original))
@@ -658,7 +794,8 @@ class Masker:
             self.db.commit()
 
     def _from_model(self, kind, value):
-        return self._get(self._mk(kind, value))
+        with self._held():
+            return self._get(self._mk(kind, value))
 
     def restore_args(self, name, args):
         """The agent read a file masked and now edits it: put that file's own values back, so a token never
@@ -718,7 +855,8 @@ class Masker:
         return [self._input(v) for v in o] if isinstance(o, list) else self._any(o)
 
     def _binary(self, what):
-        self.images += 1
+        with self.lock:
+            self.images += 1
         return {"type": "text", "text": IMAGE_NOTE.format(what=what)}
 
     def block(self, b, role):
@@ -800,29 +938,56 @@ class Masker:
             return [self._oa_part(x) for x in c]
         if isinstance(c, dict):
             if c.get("type") in ("input_image", "input_file", "image_url") and not self.allow_images:
-                self.images += 1
+                with self.lock:
+                    self.images += 1
                 return {"type": "input_text", "text": IMAGE_NOTE.format(what="image" if "image" in c["type"] else "file")}
             return {k: v if k in _RAW_KEYS or k in _OA_RAW else self._any(v) for k, v in c.items()}
         return c
 
+    def _begin(self):
+        """Start of a request: its counters, what the model wrote meanwhile, values other maskers learned."""
+        _work.wait = _work.new = _work.full = _work.incr = _work.texts = _work.carried = _work.caught = 0
+        with self._held():
+            self._flush_model()
+        self.refresh_map()
+        if self.cfg.get("recheck_mask") and _mtime(RECHECK) != self.recheck_seen:
+            self._new_promoted()
+        if self.WHOLE:                                   # the texts of one request, one request at a time
+            t = time.time()
+            self.lock.acquire()
+            _work.wait += time.time() - t
+            _work.holding = True
+
+    def _new_promoted(self):
+        """The daily recheck found more values that look like a person: masked from this request on, in old
+        texts too (each is checked against them once more)."""
+        seen = _mtime(RECHECK)
+        with self._held():
+            self.recheck_seen = seen
+            self.promoted = _promoted_matcher(self.mapping)
+            self.fresh.clear()
+            self.db.execute("delete from checked")
+
+    def _let_go(self):
+        if getattr(_work, "holding", False):
+            _work.holding = False
+            self.lock.release()
+
     def responses(self, body, session=None):
         """Mask an OpenAI Responses API body (Codex)."""
-        t = time.time()
-        with self.lock:
-            _work.wait, _work.new, _work.full, _work.incr, _work.texts, _work.carried = time.time() - t, 0, 0, 0, 0, 0
-            self._flush_model()
-            self.refresh_map()
-            caught0 = self.caught
-            try:
-                out = dict(body)
-                if isinstance(body.get("instructions"), str):
-                    out["instructions"] = self.text(body["instructions"]) + "\n\n" + TOKEN_NOTE
-                if "input" in body:
-                    inp = body["input"]
-                    out["input"] = self.text(inp) if isinstance(inp, str) else [self._oa_item(x) for x in inp] \
-                        if isinstance(inp, list) else self._any(inp)
-                if isinstance(body.get("tools"), list):
-                    out["tools"] = self._schema(body["tools"])
+        self._begin()
+        try:
+            out = dict(body)
+            if isinstance(body.get("instructions"), str):
+                out["instructions"] = self.text(body["instructions"]) + "\n\n" + TOKEN_NOTE
+            if "input" in body:
+                inp = body["input"]
+                out["input"] = self.text(inp) if isinstance(inp, str) else [self._oa_item(x) for x in inp] \
+                    if isinstance(inp, list) else self._any(inp)
+            if isinstance(body.get("tools"), list):
+                out["tools"] = self._schema(body["tools"])
+            self._let_go()
+            with self.book:
                 try:
                     self.record({"model": body.get("model"), "messages": [
                         {"role": (x.get("role") or x.get("type") or "?") if isinstance(x, dict) else "user",
@@ -833,50 +998,41 @@ class Masker:
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass
                 if session and isinstance(out.get("input"), list):
-                    self._count(session, {"messages": out["input"]}, self.caught - caught0)
-                return out
-            finally:
-                if len(self.mapping) != self.saved and self.reversible:
-                    MS._save_map(self.map_path, self.mapping)
-                    self.saved = len(self.mapping)
-                self.db.commit()
+                    self._count(session, {"messages": out["input"]}, _work.caught)
+            return out
+        finally:
+            self._finish()
 
     def request(self, body, session=None):
         """Mask a Messages API request body (returns a new one)."""
-        t = time.time()
-        with self.lock:
-            _work.wait, _work.new, _work.full, _work.incr, _work.texts, _work.carried = time.time() - t, 0, 0, 0, 0, 0
-            self._flush_model()
-            self.refresh_map()
-            caught0 = self.caught
-            try:
-                out = dict(body)
-                if isinstance(body.get("system"), list):  # the attribution block must arrive byte for byte
-                    out["system"] = [b if isinstance(b, dict) and str(b.get("text", "")).startswith("x-anthropic-")
-                                     else self.block(b, "system") for b in body["system"]]
-                    if body.get("tools"):            # last, so nothing before it moves; always, so it never changes
-                        out["system"].append({"type": "text", "text": TOKEN_NOTE})
-                elif "system" in body:
-                    out["system"] = self._content(body["system"], "system")
-                if "messages" in body:
-                    if not isinstance(body["messages"], list) or not all(isinstance(m, dict) for m in body["messages"]):
-                        raise TypeError("messages")
-                    out["messages"] = [{k: self._content(v, m.get("role")) if k == "content" else v if k in _RAW_KEYS
-                                        else self._any(v) for k, v in m.items()} for m in body["messages"]]
-                if isinstance(body.get("tools"), list):
-                    out["tools"] = self._schema(body["tools"])
+        self._begin()
+        try:
+            out = dict(body)
+            if isinstance(body.get("system"), list):  # the attribution block must arrive byte for byte
+                out["system"] = [b if isinstance(b, dict) and str(b.get("text", "")).startswith("x-anthropic-")
+                                 else self.block(b, "system") for b in body["system"]]
+                if body.get("tools"):            # last, so nothing before it moves; always, so it never changes
+                    out["system"].append({"type": "text", "text": TOKEN_NOTE})
+            elif "system" in body:
+                out["system"] = self._content(body["system"], "system")
+            if "messages" in body:
+                if not isinstance(body["messages"], list) or not all(isinstance(m, dict) for m in body["messages"]):
+                    raise TypeError("messages")
+                out["messages"] = [{k: self._content(v, m.get("role")) if k == "content" else v if k in _RAW_KEYS
+                                    else self._any(v) for k, v in m.items()} for m in body["messages"]]
+            if isinstance(body.get("tools"), list):
+                out["tools"] = self._schema(body["tools"])
+            self._let_go()
+            with self.book:
                 try:
                     self.record(out, session, "claude-code")
                 except (OSError, ValueError, TypeError):
-                    pass                                 # a full disk must not stop the work
+                    pass                             # a full disk must not stop the work
                 if session and body.get("messages"):
-                    self._count(session, out, self.caught - caught0)
-                return out
-            finally:                                     # also when refused: no token may exist without its map entry
-                if len(self.mapping) != self.saved and self.reversible:
-                    MS._save_map(self.map_path, self.mapping)
-                    self.saved = len(self.mapping)
-                self.db.commit()
+                    self._count(session, out, _work.caught)
+            return out
+        finally:                                     # also when refused: no token may exist without its map entry
+            self._finish()
 
 
 def _mtime(p):
@@ -1497,6 +1653,7 @@ def serve(port=None, upstream=None, after=None):
             pass
     if after:
         warm()                                           # a handover: ready before it takes any request
+    alive = _hold_alive()                                # before it listens: the front then stays away
     end = time.time() + (20 if after else 3)
     while True:
         try:
@@ -1549,6 +1706,8 @@ def serve(port=None, upstream=None, after=None):
                     srv.process_request(req, client)
                 srv.socket.close()
             finally:
+                if alive:
+                    alive.close()                        # no longer listening: the front may answer
                 closed.set()
         threading.Thread(target=go, daemon=True).start()
     signal.signal(signal.SIGTERM, _stopping)
@@ -1579,6 +1738,8 @@ def serve(port=None, upstream=None, after=None):
         return
     if not (stopping.locked() and closed.wait(10)):      # stopped another way: close it here
         srv.socket.close()
+        if alive:
+            alive.close()
     end = time.time() + 900
     while (Handler.active or Handler.busy) and time.time() < end:
         time.sleep(0.2)
@@ -1627,20 +1788,28 @@ def _watch_plugin(srv):
 
 
 # ───────────────────────── on / off / run / status ─────────────────────────
-def status(port=None, timeout=1.0):
+def _ask(port=None, timeout=1.0):
+    """What answers /shushkit/status: a dict, "refused" if nothing listens, None if no usable answer in time."""
     try:
         c = http.client.HTTPConnection("127.0.0.1", port or _port(), timeout=timeout)
         c.request("GET", "/shushkit/status")
         d = json.loads(c.getresponse().read())
-        return d if d.get("shushkit") else None
+        return d if isinstance(d, dict) else None
+    except ConnectionRefusedError:
+        return "refused"
     except (OSError, ValueError, http.client.HTTPException, AttributeError):
         return None
 
 
+def status(port=None, timeout=1.0):
+    d = _ask(port, timeout)
+    return d if isinstance(d, dict) and d.get("shushkit") else None
+
+
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 45
-VERSION = "0.25.0"                                       # the plugin's version: the same in plugin.json
+GENERATION = 46
+VERSION = "0.26.0"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
@@ -1659,8 +1828,13 @@ PIDFILE = os.path.join(HOME, "gateway.pid")
 def _probe(port=None, timeout=3.0):
     """"ok" if the gateway answers, "busy" if something holds the port but doesn't answer in time (a loaded
     machine, a long request), "gone" if nothing accepts connections."""
-    if status(port, timeout=timeout):
+    d = _ask(port, timeout)
+    if isinstance(d, dict) and d.get("shushkit"):
         return "ok"
+    if isinstance(d, dict) and d.get("front"):           # the front answers: no gateway, unless it says one runs
+        return "gone" if d.get("gateway") == "down" else "busy"
+    if d == "refused":
+        return "gone"
     try:
         socket_ = __import__("socket").create_connection(("127.0.0.1", port or _port()), timeout=timeout)
         socket_.close()
@@ -2059,6 +2233,232 @@ def rollback(target=None):
     return 0 if ok else 1
 
 
+# ── the front: what a client hears when no gateway is running (off by default: "front": true) ──
+ALIVE = os.path.join(HOME, "gateway.alive")              # every running gateway holds a shared lock on it
+FRONT_GRACE = 12          # seconds a gateway may be away (a restart) before clients are told it is down
+FRONT_DOWN = ("Shushkit's gateway is not running, so nothing was sent to the AI. The background service starts it "
+              "again on its own; send your message once more in a moment. If this keeps happening, run "
+              "`shushkit status` in a terminal (the log is ~/.shushkit/gateway.log), or turn Shushkit off with "
+              "/shushkit:off.")
+
+
+def _hold_alive():
+    """A running gateway says so: a shared lock on ALIVE, from just before it listens until it stops listening
+    (the system drops it if the gateway is killed). Never waits more than a moment: the front holds it only
+    while it starts listening."""
+    try:
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        f = open(ALIVE, "a")
+    except OSError:
+        return None
+    end = time.time() + 2
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if time.time() > end:
+                return f
+            time.sleep(0.01)
+
+
+_ours_seen = {}
+
+
+def _gateway_alive():
+    """Is a gateway running? Its lock on ALIVE says so; gateway.pid covers releases from before that lock."""
+    try:
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        with open(ALIVE, "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(f, fcntl.LOCK_UN)
+    except OSError:
+        return True                                      # can't tell: then the front stays out of the way
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return False
+    if pid == os.getpid() or not _alive(pid):
+        return False
+    seen = _ours_seen.get(pid)
+    if seen is None or time.time() - seen[1] > 10:      # `ps` at most every 10 s
+        seen = _ours_seen[pid] = (_ours_pid(pid), time.time())
+    return seen[0]
+
+
+class _FrontHandler(http.server.BaseHTTPRequestHandler):
+    """Answers in place of a gateway that isn't running. It forwards nothing and opens no connection: it has
+    no code that could. During the first FRONT_GRACE seconds it asks the client to retry (a restart looks like
+    a short delay); after that it says the gateway is down, and that the request was not sent."""
+    protocol_version = "HTTP/1.1"
+    front = None
+
+    def _answer(self):
+        self.close_connection = True
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if 0 < n <= 64 << 20:                            # read it (and drop it), so the client gets our answer
+            left = n
+            while left > 0:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        alive = _gateway_alive()
+        down = not alive and self.front.away() >= FRONT_GRACE
+        if urllib.parse.urlparse(self.path).path.startswith("/shushkit/"):
+            obj, retry = {"front": True, "gateway": "down" if not alive else "running", "id": self.front.id}, "false"
+        elif down:
+            obj, retry = {"type": "error", "error": {"type": "api_error", "message": FRONT_DOWN}}, "false"
+        else:
+            obj, retry = {"type": "error", "error": {"type": "api_error", "message":
+                          "Shushkit's gateway is restarting; nothing was sent. Retrying."}}, "true"
+        raw = json.dumps(obj).encode()
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("x-should-retry", retry)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(raw)
+        self.front.answered += 1
+        self.front.total += 1
+        if down:
+            self.front.told += 1
+
+    do_GET = do_POST = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _answer
+
+    def log_message(self, *a):
+        pass
+
+
+class _FrontServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    allow_reuse_port = True                              # a gateway can always start listening next to it
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        pass                                             # a client that hung up: nothing to say
+
+
+class _Front:
+    """Starts listening on the gateway's port only when no gateway runs, then stays. macOS gives a new
+    connection to the socket that started listening last: every gateway started after the front gets every
+    connection, and the front only gets them once no gateway listens any more (killed, crashed, stopped), at
+    once, with no moment where the port refuses. So a healthy request never passes through it. Should it ever
+    have started listening after a running gateway (a race), it would be the one answering: it checks for that
+    while a gateway runs, and steps aside."""
+
+    def __init__(self, port):
+        self.port, self.srv, self.since, self.answered, self.told, self.total = port, None, 0.0, 0, 0, 0
+        self.id, self.looked, self.was_alive, self.bound, self.tried = os.urandom(6).hex(), 0.0, True, 0.0, 0.0
+
+    def away(self):
+        """Seconds since the gateway went away (0 if it runs)."""
+        if self.was_alive:
+            self.since, self.was_alive = time.time(), False
+        return time.time() - self.since
+
+    def _taken(self):
+        """Something answers on the port (a gateway from before the ALIVE lock, or another program)."""
+        try:
+            __import__("socket").create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+            return True
+        except OSError as e:
+            return not isinstance(e, ConnectionRefusedError)
+
+    def step(self):
+        alive = _gateway_alive()
+        if self.srv is None:
+            if alive or time.time() - self.tried < 1:
+                return
+            self.tried = time.time()                     # another program on the port: ask it once a second
+            if self._taken():
+                return
+            try:
+                f = open(ALIVE, "a")
+            except OSError:
+                return
+            try:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)    # no gateway may start in between
+                except OSError:
+                    return
+                handler = type("H", (_FrontHandler,), {"front": self})
+                try:
+                    self.srv = _FrontServer(("127.0.0.1", self.port), handler)
+                except OSError:
+                    return
+            finally:
+                f.close()
+            self.since, self.was_alive, self.bound = time.time(), False, time.time()
+            threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
+            _log(f"front: listening on port {self.port}, behind any gateway that starts (no gateway running now)")
+            return
+        if not alive:
+            self.away()                                  # the gateway just went away: the outage counts from now
+            return
+        if not self.was_alive:
+            self.was_alive = True
+            if self.answered:
+                _log(f"front: a gateway is running again (meanwhile answered {self.answered} request(s), "
+                     f"{self.told} of them told the gateway was down)")
+                self.answered = self.told = 0
+        if time.time() - self.bound < 30 and time.time() - self.looked >= 1:
+            # a gateway runs and the front started listening only just now: is the front the one answering?
+            self.looked = time.time()
+            d = _ask(self.port, 1.0)
+            if isinstance(d, dict) and d.get("front") and d.get("id") == self.id:
+                self.close()
+                _log("front: it was answering while a gateway runs; stepped aside")
+
+    def close(self):
+        srv, self.srv = self.srv, None
+        if srv is None:
+            return
+        srv.shutdown()
+        try:
+            srv.socket.setblocking(False)                # connections already queued here: answer them
+            while True:
+                try:
+                    req, client = srv.socket.accept()
+                except OSError:
+                    break
+                req.setblocking(True)
+                srv.process_request(req, client)
+        finally:
+            srv.server_close()
+
+
+def _front_loop():
+    """In the background service: the front, when "front" is on in config.json. Never takes the service down."""
+    front, cfg_seen, on, port = None, None, False, None
+    while True:
+        try:
+            now = _mtime(CONFIG)
+            if now != cfg_seen:
+                cfg_seen = now
+                cfg = _global_config()
+                on, port = bool(cfg.get("front")), _port(cfg)
+            if front and (not on or front.port != port):
+                front.close()
+                front = None
+            if on:
+                front = front or _Front(port)
+                front.step()
+        except Exception as e:                           # noqa: BLE001
+            _log(f"front: {type(e).__name__}")
+        time.sleep(0.1 if front is None or front.srv is None else 0.25)
+
+
 def supervise():
     """Run by launchd. Keeps one gateway answering, and moves it to a new release once ~/.shushkit/cli
     has changed and settled. When this file itself changes it exits, and launchd starts the new one."""
@@ -2077,6 +2477,7 @@ def supervise():
     with open(mark, "w") as f:
         f.write(str(os.getpid()))
     archive_release()
+    threading.Thread(target=_front_loop, daemon=True).start()
     acted, last, misses = None, None, 0
     next_look, rk = time.time() + 120, None
     while True:
@@ -4122,6 +4523,15 @@ def _codex_hook(path, on):
     _write_text(path, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 
 
+def front(on):
+    _edit_config(lambda c: c.__setitem__("front", on))
+    print("When the gateway isn't running, Claude Code now hears that at once (after a 12 s grace for a restart) "
+          "instead of retrying for 3 minutes. Nothing is ever sent unmasked." if on else
+          "The front is off: with the gateway stopped, Claude Code retries for about 3 minutes, then fails.")
+    if on and not service_wanted():
+        print("Note: the front runs in the background service (macOS); there is none here.")
+
+
 def images(on):
     _edit_config(lambda c: c.__setitem__("allow_images", on))
     print("Images and PDFs now go to the AI as they are (text in them is not masked)." if on else
@@ -4366,6 +4776,10 @@ def main():
         if not rest or rest[0] not in ("on", "off"):
             sys.exit("usage: shushkit images on | off")
         images(rest[0] == "on")
+    elif cmd == "front":
+        if not rest or rest[0] not in ("on", "off"):
+            sys.exit("usage: shushkit front on | off")
+        front(rest[0] == "on")
     elif cmd == "codex":
         if rest and rest[0] not in ("on", "off"):
             sys.exit("usage: shushkit codex [on | off]")

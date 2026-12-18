@@ -16,6 +16,7 @@ import urllib.parse
 
 HOME = os.path.expanduser("~/.shushkit")
 STATE = os.path.join(HOME, "sessions.json")
+MAP_MOST = 16 << 20                                      # about 30 times its size after a few weeks of use
 
 
 def _port():
@@ -34,6 +35,8 @@ def _status(port, sid):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
         c.request("GET", "/shushkit/status?session=" + urllib.parse.quote(sid))
         d = json.loads(c.getresponse().read())
+        if d.get("front") and d.get("gateway") == "down":
+            return "refused"                             # the front answers for a gateway that isn't running
         return d if d.get("shushkit") else None
     except ConnectionRefusedError:
         return "refused"
@@ -158,7 +161,9 @@ if __name__ == "__main__":
         data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         delta = data.get("delta") or ""
         shown = delta
-        if "⟦" in delta:
+        # The map is read whole: 3 ms at 0.5 MB, 35 ms at 5 MB, 0.35 s at 26 MB. Past MAP_MOST the tokens are
+        # shown as they are rather than holding up every message.
+        if "⟦" in delta and os.path.getsize(os.path.join(HOME, "stream-map.json")) <= MAP_MOST:
             with open(os.path.join(HOME, "stream-map.json"), encoding="utf-8") as f:
                 mapping = json.load(f)
             shown = re.sub(r"⟦[A-Z]+-PII-[0-9a-f]{8}⟧", lambda m: mapping.get(m.group(), m.group()), delta)

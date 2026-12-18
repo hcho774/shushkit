@@ -47,6 +47,7 @@ ENV = dict(os.environ, HOME=home, SHUSHKIT_PORT=str(PORT), SHUSHKIT_SERVICE_LABE
 for k in ("ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "SHUSHKIT_NO_SERVICE"):
     ENV.pop(k, None)
 _p = _f = 0
+FRONT = bool(os.environ.get("FRONT"))                    # FRONT=1: the same with the front on (0.26.0)
 
 
 def check(name, cond, detail=""):
@@ -200,6 +201,10 @@ def serving():
 
 
 handovers = []
+if FRONT:
+    with open(os.path.join(SK, "config.json"), "w") as f:
+        json.dump({"front": True}, f)
+    print("  (with the front on)")
 try:
     o = run("on")
     st = wait(lambda: (status() or {}).get("generation") == 902 and status(), 60)
@@ -264,6 +269,8 @@ try:
     check("one supervisor at the end", wait(lambda: len(supervisors()) == 1, 20), supervisors())
     log = open(os.path.join(SK, "gateway.log")).read()
     check("no tracebacks in the log", "Traceback" not in log, log[-1200:])
+    check("the front never answered while a gateway ran", "was answering while a gateway runs" not in log
+          and "told the gateway was down" not in log.replace("0 of them told", ""))
     # how slow status got around each handover (the question from batch 2)
     for i, (t0, t1, t2, _) in enumerate(handovers):
         for name, a, b in (("rollback", t0, t1 + 5), ("forward", t1 + 3, t2 + 5)):
