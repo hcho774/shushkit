@@ -75,6 +75,12 @@ CODEX_CHATGPT = "https://chatgpt.com/backend-api/codex"
 CODEX_API = "https://api.openai.com/v1"
 
 
+# Raise this when a change to this file changes how a text is masked (Masker.text and what it calls). Texts
+# remembered from before are then masked again. A release that doesn't change it keeps every remembered text,
+# so it doesn't make each open conversation re-mask its whole history on its next request.
+MASKING = 1
+
+
 def _load_engine():
     for d in (_HERE, os.path.join(_HERE, "..", "app")):
         p = os.path.join(d, "shushkit-mask.py")
@@ -87,7 +93,14 @@ def _load_engine():
                 if part:
                     with open(part, "rb") as f:
                         h.update(f.read())
-            m.FINGERPRINT = h.hexdigest()
+            m.FINGERPRINT = h.hexdigest()               # this release (decides when to replace the gateway)
+            h = hashlib.sha256()                         # how texts are masked (decides what is remembered)
+            for part in (p, m._find("names.txt"), m._find("mask-rules.json")):
+                if part:
+                    with open(part, "rb") as f:
+                        h.update(f.read())
+            h.update(f"gateway masking {MASKING}".encode())
+            m.MASKING_FP = h.hexdigest()
             m.BUILT = int(max(os.path.getmtime(x) for x in
                               (p, os.path.realpath(__file__), m._find("names.txt"), m._find("mask-rules.json")) if x))
             return m
@@ -247,7 +260,7 @@ class Masker:
         self.masked_values = self.images = self.caught = 0
         self.convs = {}
         self.sessions = {}                               # Claude Code session -> what its last request held
-        fp = (MS.FINGERPRINT + json.dumps(cfg, sort_keys=True) + repr(self.identity) +
+        fp = (MS.MASKING_FP + json.dumps(cfg, sort_keys=True) + repr(self.identity) +
               repr([r.pattern for r in self.mask_res]))       # a new terms list is a new masking
         self.salt = hmac.new(MS._key(), fp.encode(), hashlib.sha256).digest()
         self.reversible = cfg.get("reversible", True)
@@ -270,6 +283,18 @@ class Masker:
         # value), and for each remembered text how far down that list it has been checked
         self.db.execute("create table if not exists seq (i integer primary key, tok text unique)")
         self.db.execute("create table if not exists checked (k blob primary key, n integer, t integer)")
+        # earlier maskings (an engine update): a text remembered under one of them is carried over and checked
+        # again against every known value, instead of being masked from scratch on the next request
+        # Only an engine update carries texts over: with other settings (level, terms, username) they are masked
+        # again, as those settings ask.
+        rest = fp[len(MS.MASKING_FP):]
+        self.settings = hashlib.sha256(rest.encode()).digest()
+        self.db.execute("create table if not exists salts (salt blob primary key, t integer, settings blob)")
+        if not self.db.execute("select 1 from salts limit 1").fetchone():
+            self._legacy_salts(cfg, rest)
+        self.db.execute("insert or ignore into salts values (?, ?, ?)", (self.salt, int(time.time()), self.settings))
+        self.old_salts = [r[0] for r in self.db.execute(
+            "select salt from salts where salt != ? and settings = ? order by t desc limit 3", (self.salt, self.settings))]
         self.db.execute("delete from checked where t < ?", (int(time.time()) - 60 * 86400,))
         self.seq = {tok: i for i, tok in self.db.execute("select i, tok from seq")}
         self.rev = MS.current({self.mapping[t]: t for (t,) in self.db.execute("select tok from known") if t in self.mapping})
@@ -277,6 +302,29 @@ class Masker:
         self.hot = {}
         self._user_setup()
         self.fresh = {}                                  # memo key -> how many values were known when checked
+
+    def _legacy_salts(self, cfg, rest):
+        """Before 0.22.2 what was remembered was keyed by the whole release, gateway file included. Work out those
+        keys from the releases kept in ~/.shushkit/versions, so the first update to 0.22.2 carries texts over
+        instead of masking every open conversation again."""
+        try:
+            kept = sorted(os.listdir(VERSIONS))
+        except OSError:
+            return
+        for v in kept:
+            d = os.path.join(VERSIONS, v)
+            try:
+                h = hashlib.sha256()
+                for fn in ("shushkit-mask.py", "shushkit-gateway.py", "names.txt", "mask-rules.json"):
+                    with open(os.path.join(d, fn), "rb") as f:
+                        h.update(f.read())
+                with open(os.path.join(d, "release.json")) as f:
+                    saved = int(json.load(f).get("saved") or 0)
+            except (OSError, ValueError):
+                continue
+            old = hmac.new(MS._key(), (h.hexdigest() + rest).encode(), hashlib.sha256).digest()
+            if old != self.salt:
+                self.db.execute("insert or ignore into salts values (?, ?, ?)", (old, saved, self.settings))
 
     # one piece of text -> always the same masked text
     def _k(self, kind, text):
@@ -352,6 +400,17 @@ class Masker:
         got = self._get(k)
         top = self._sync_seq()
         _work.texts = getattr(_work, "texts", 0) + 1
+        if got is None and self.old_salts:
+            for salt in self.old_salts:
+                row = self.db.execute("select v from memo where k=?", (hmac.new(
+                    salt, ("t\0" + t).encode("utf-8", "surrogatepass"), hashlib.sha256).digest(),)).fetchone()
+                if row:
+                    got = row[0]                         # as it was sent before; checked in full below
+                    self._put(k, got)
+                    self.fresh.pop(k, None)
+                    self.db.execute("delete from checked where k=?", (k,))
+                    _work.carried = getattr(_work, "carried", 0) + 1
+                    break
         if got is None:
             _work.new = getattr(_work, "new", 0) + 1
             before, known = len(self.mapping), len(self.rev)
@@ -714,7 +773,7 @@ class Masker:
         """Mask an OpenAI Responses API body (Codex)."""
         t = time.time()
         with self.lock:
-            _work.wait, _work.new, _work.full, _work.incr, _work.texts = time.time() - t, 0, 0, 0, 0
+            _work.wait, _work.new, _work.full, _work.incr, _work.texts, _work.carried = time.time() - t, 0, 0, 0, 0, 0
             self._flush_model()
             self.refresh_map()
             caught0 = self.caught
@@ -750,7 +809,7 @@ class Masker:
         """Mask a Messages API request body (returns a new one)."""
         t = time.time()
         with self.lock:
-            _work.wait, _work.new, _work.full, _work.incr, _work.texts = time.time() - t, 0, 0, 0, 0
+            _work.wait, _work.new, _work.full, _work.incr, _work.texts, _work.carried = time.time() - t, 0, 0, 0, 0, 0
             self._flush_model()
             self.refresh_map()
             caught0 = self.caught
@@ -867,7 +926,8 @@ def _timing(kind, mask_s, reply_s, total_s, size=0, work=None):
         _log(f"slow: Shushkit added {mask_s + reply_s:.1f} s to a {kind} request "
              f"(masking {mask_s:.1f} s of which {w.get('wait_ms', 0) / 1000:.1f} s waiting for another request; "
              f"reply {reply_s:.1f} s; {size // 1024} KB, {w.get('texts', 0)} texts: {w.get('new', 0)} new, "
-             f"{w.get('full', 0)} checked in full, {w.get('incr', 0)} for new values only)")
+             f"{w.get('full', 0)} checked in full, {w.get('incr', 0)} for new values only, {w.get('carried', 0)} carried over "
+             f"from an earlier engine)")
 
 
 SENT_LIMIT = 8 << 20        # past this, the older half of sent.jsonl is dropped
@@ -1250,7 +1310,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.size = len(raw)
             self.work = {"wait_ms": round(getattr(_work, "wait", 0) * 1000), "texts": getattr(_work, "texts", 0),
                          "new": getattr(_work, "new", 0), "full": getattr(_work, "full", 0),
-                         "incr": getattr(_work, "incr", 0)}
+                         "incr": getattr(_work, "incr", 0), "carried": getattr(_work, "carried", 0)}
         self.used = masker if body is not None else None
         with Handler.gate:
             Handler.requests += body is not None
@@ -1540,8 +1600,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 41
-VERSION = "0.22.1"                                       # the plugin's version: the same in plugin.json
+GENERATION = 42
+VERSION = "0.22.2"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):

@@ -139,7 +139,7 @@ time.sleep(0.2)
 rows = [json.loads(x) for x in open(os.path.join(home, ".shushkit", "timing.jsonl"))]
 check("timing recorded for a request", rows and rows[-1]["kind"] == "claude" and "mask_ms" in rows[-1], rows[-1:])
 check("…counts only (no text)", all(set(r) <= {"t", "kind", "mask_ms", "reply_ms", "total_ms", "kb", "wait_ms", "texts",
-                                             "new", "full", "incr"} and
+                                             "new", "full", "incr", "carried"} and
                                    all(isinstance(v, (int, float)) for k, v in r.items() if k != "kind") for r in rows), rows[-1:])
 check("…with size, lock wait and how many texts were new", {"kb", "wait_ms", "texts", "new"} <= set(rows[-1]), rows[-1])
 GW._timing("claude", 5.2, 0.1, 9.0)

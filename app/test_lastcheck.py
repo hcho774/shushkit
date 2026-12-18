@@ -159,6 +159,100 @@ print(f"  ({len(json.dumps(B)) // 1024} KB conversation: after a restart {after_
       f"checking everything; after one new value elsewhere {after_new_value:.2f} s vs {full_new:.2f} s)")
 check("after a restart: quicker than checking everything", after_restart < full_restart, (after_restart, full_restart))
 check("after a new value elsewhere: quicker than checking everything", after_new_value < full_new, (after_new_value, full_new))
+
+# a release that doesn't change masking keeps every remembered text (0.22.2): the key doesn't follow the gateway file
+LIB = os.path.join(HERE, "..", "plugin", "shushkit", "lib")
+d1, d2 = tempfile.mkdtemp(prefix="shushkit-lc-r1-"), tempfile.mkdtemp(prefix="shushkit-lc-r2-")
+for d in (d1, d2):
+    shutil.rmtree(d)
+    shutil.copytree(LIB, d)
+with open(os.path.join(d2, "shushkit-gateway.py"), "a") as f:
+    f.write("\n# a later release that changes nothing about masking\n")
+
+
+def engine(d):
+    spec = importlib.util.spec_from_file_location(f"g{abs(hash(d))}", os.path.join(d, "shushkit-gateway.py"))
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    return g.MS
+
+
+E1, E2 = engine(d1), engine(d2)
+check("another release: what is remembered stays valid", E1.MASKING_FP == E2.MASKING_FP)
+check("…while the release itself is told apart (the gateway is still replaced)", E1.FINGERPRINT != E2.FINGERPRINT)
+src = open(os.path.join(d2, "shushkit-gateway.py")).read().replace("\nMASKING = 1\n", "\nMASKING = 1000\n")
+open(os.path.join(d2, "shushkit-gateway.py"), "w").write(src)
+check("raising MASKING starts afresh", engine(d2).MASKING_FP != E1.MASKING_FP)
+
+# an engine update: texts masked before are carried over and checked in full, not masked from scratch
+hc = tempfile.mkdtemp(prefix="shushkit-lc-c-")
+GC = load(hc)
+conv = ["\n".join(block(5000 + 40 * i + j) for j in range(40)) for i in range(120)]
+BC = body(conv)
+m1 = GC.Masker({})
+o1 = json.dumps(m1.request(json.loads(json.dumps(BC)), "C"), ensure_ascii=False)
+o1 = json.dumps(m1.request(json.loads(json.dumps(BC)), "C"), ensure_ascii=False)
+m1.db.commit()
+GC.MS.MASKING_FP = "an engine update"
+m2 = GC.Masker({})
+t = time.time()
+o2 = json.dumps(m2.request(json.loads(json.dumps(BC)), "C"), ensure_ascii=False)
+carried_s = time.time() - t
+w = dict(GC._work.__dict__)
+check("engine update: the history is carried over, none of it masked again", w.get("carried", 0) >= 120 and w.get("new", 0) <= 2, w)
+check("…and sent exactly as before", o1 == o2)
+m2.request({"model": "x", "messages": [{"role": "user", "content": "name: Philippa Gallowglass\nemail: pg@mail.example"}]}, "o")
+m2.request({"model": "x", "messages": [{"role": "user", "content": "next"}]}, "o")
+old = {"model": "x", "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "q",
+                                                               "content": "earlier: Zebulon Quackenbush phoned"}]}]}
+m2.request(json.loads(json.dumps(old)), "C2")                 # remembered before the name is known
+m2.db.commit()
+GC.MS.MASKING_FP = "yet another update"
+m3 = GC.Masker({})
+m3.request({"model": "x", "messages": [{"role": "user", "content": "name: Zebulon Quackenbush\nemail: zq@mail.example"}]}, "o")
+m3.request({"model": "x", "messages": [{"role": "user", "content": "next"}]}, "o")
+o3 = json.dumps(m3.request(json.loads(json.dumps(old)), "C2"), ensure_ascii=False)
+check("…a carried text still gets values learned since masked", "Quackenbush" not in o3 and GC._work.carried == 1,
+      (o3[:200], GC._work.carried))
+# a settings change (here level 5) is not an engine update: those texts are masked again with the new settings
+m5 = GC.Masker({"level": "strict"})
+m5.request(json.loads(json.dumps(BC)), "C")
+check("a settings change masks again, nothing carried over", GC._work.carried == 0 and GC._work.new >= 120,
+      dict(GC._work.__dict__))
+GC.MS.setup({}, "standard")
+GC.MS.MASKING_FP = "fresh, for comparison"
+hf = tempfile.mkdtemp(prefix="shushkit-lc-f-")
+GF = load(hf)
+mf = GF.Masker({})
+t = time.time()
+mf.request(json.loads(json.dumps(BC)), "C")
+fresh_s = time.time() - t
+print(f"  ({len(json.dumps(BC)) // 1024} KB after an engine update: carried over {carried_s:.2f} s, masked from scratch {fresh_s:.2f} s)")
+check("…much quicker than masking it all again", carried_s < fresh_s, (carried_s, fresh_s))
+homes += [hc, hf, d1, d2]
+
+# the first start of 0.22.2: texts remembered under the old keys (which followed the whole release) carry over
+import hashlib  # noqa: E402
+hl = tempfile.mkdtemp(prefix="shushkit-lc-l-")
+GL = load(hl)
+vd = os.path.join(GL.HOME, "versions", "0.22.1")
+shutil.copytree(LIB, vd)
+json.dump({"version": "0.22.1", "generation": 41, "saved": int(time.time()) - 600}, open(os.path.join(vd, "release.json"), "w"))
+hh = hashlib.sha256()
+for fn in ("shushkit-mask.py", "shushkit-gateway.py", "names.txt", "mask-rules.json"):
+    hh.update(open(os.path.join(vd, fn), "rb").read())
+real_fp, GL.MS.MASKING_FP = GL.MS.MASKING_FP, hh.hexdigest()     # how 0.22.1 keyed what it remembered
+mo = GL.Masker({})
+mo.request(json.loads(json.dumps(BC)), "C")
+ol = json.dumps(mo.request(json.loads(json.dumps(BC)), "C"), ensure_ascii=False)   # the next turn, as it went out
+mo.db.execute("drop table salts")                              # a database from before 0.22.2
+mo.db.commit()
+GL.MS.MASKING_FP = real_fp
+mn = GL.Masker({})
+on = json.dumps(mn.request(json.loads(json.dumps(BC)), "C"), ensure_ascii=False)
+check("first start of 0.22.2: what 0.22.1 remembered is carried over", GL._work.carried >= 120 and on == ol,
+      dict(GL._work.__dict__))
+homes.append(hl)
 for h in homes:
     shutil.rmtree(h, ignore_errors=True)
 print(f"\n{_p} passed, {_f} failed")
