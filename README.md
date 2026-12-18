@@ -190,6 +190,17 @@ ever sees the token. What it doesn't do or can break:
 - Turning it on or off changes the system prompt once, so the next request isn't served from the prompt cache.
 - A file or MCP server that receives the real path gets the real path; only the model doesn't.
 
+## The daily recheck
+
+Once a day, when the gateway has had no request for ten minutes and the machine isn't busy, the background
+service re-reads what was sent since the last run with everything Shushkit knows by then (`shushkit recheck`
+runs it by hand). It counts values that are known now but went out in the clear, and how many more items
+level 5 would have masked; the report shows them under "found late by the recheck". With
+`"recheck_mask": true` the ones that look like a person are also masked by the last check from then on (off by
+default, since it changes what is sent). It reads only what was sent, which is already masked, so it can find
+values that went out in the clear and are known now, never values nobody has recognised yet; seeing more would
+mean keeping unmasked text, which Shushkit doesn't do. It uses no model and no network.
+
 ## Use
 
 ```bash

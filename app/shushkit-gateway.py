@@ -176,6 +176,7 @@ class Masker:
         # is about to leave as it is, even where the detectors didn't see it this time
         self.every = every
         self.net = MS.Learned(self.every)
+        self.promoted = _promoted_matcher(self.mapping) if cfg.get("recheck_mask") else None   # off by default
         self.lock = threading.RLock()
         self.masked_values = self.images = self.caught = 0
         self.convs = {}
@@ -304,7 +305,8 @@ class Masker:
     def _last_check(self, t):
         """Values masked before must not leave in the clear. Returns (text, how many were caught)."""
         scan = MS.TOKEN_RE.sub(lambda m: "⟦" + " " * (len(m.group()) - 2) + "⟧", t)
-        spans = sorted((s, e) for s, e in self.net.spans(scan)
+        found = self.net.spans(scan) + ([m.span() for m in self.promoted.finditer(scan)] if self.promoted else [])
+        spans = sorted((s, e) for s, e in found
                        if "⟦" not in scan[s:e] and not any(r.search(t[s:e]) for r in self.keep_res)
                        and (self.tier >= 3 or MS._contact(scan[s:e])))
         if not spans:
@@ -1279,7 +1281,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 35
+GENERATION = 36
 
 
 def _keep(st):
@@ -1514,7 +1516,20 @@ def supervise():
     with open(mark, "w") as f:
         f.write(str(os.getpid()))
     acted, last, misses = None, None, 0
+    reqs, quiet_since, next_look = None, time.time(), 0
     while True:
+        if time.time() >= next_look:                     # the daily recheck, when idle
+            next_look = time.time() + 300
+            st_ = status(timeout=2) or {}
+            if st_.get("requests") != reqs:
+                reqs, quiet_since = st_.get("requests"), time.time()
+            if _recheck_due(_recheck_state().get("last"), time.time(), time.time() - quiet_since, os.getloadavg()[0]):
+                try:
+                    with open(os.path.join(HOME, "gateway.log"), "a") as log:
+                        subprocess.run(["nice", "-n", "19", sys.executable, me, "recheck"], stdin=subprocess.DEVNULL,
+                                       stdout=log, stderr=log, timeout=1800)
+                except (OSError, subprocess.SubprocessError) as e:
+                    _log(f"recheck: {type(e).__name__}")
         try:
             if os.stat(me).st_mtime_ns != mine:
                 _log("service updated: restarting")
@@ -2044,6 +2059,103 @@ def chain_verify():
     return out
 
 
+# ───────────────────────── the daily recheck ─────────────────────────
+RECHECK = os.path.join(HOME, "recheck.json")             # {"last": t, "promoted": [tokens], "done": [keys]}
+
+
+def _recheck_state():
+    try:
+        with open(RECHECK, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _promoted_matcher(mapping):
+    """Values the recheck found going out in the clear that look like a person: matched as whole words."""
+    vals = sorted({mapping[t] for t in _recheck_state().get("promoted") or [] if t in mapping}, key=len, reverse=True)
+    if not vals:
+        return None
+    return MS.re.compile(r"(?<![\w@.])(?:" + "|".join(MS.re.escape(v) for v in vals) + r")(?![\w@])")
+
+
+def _recheck_due(last, now, idle, load):
+    """Once a day, when the gateway has had no request for 10 minutes and the machine isn't busy."""
+    return (last is None or now - last >= 20 * 3600) and idle >= 600 and load < 8
+
+
+def recheck():
+    """Re-read what was sent since the last run with everything known now. Values from the map that went out
+    in the clear (outside the model's own words) are counted; those that look like a person are masked by the
+    last check from now on. What level 5 would also mask is counted only. Tokens and counts are kept, no text."""
+    import fcntl
+    with open(RECHECK + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = _recheck_state()
+        done = set(st.get("done") or [])
+        rows, keys, count = [], [], {}
+        for e in _read_jsonl(SENT):
+            h = hashlib.sha256(json.dumps(e, sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+            count[h] = count.get(h, 0) + 1
+            k = f"{h}{count[h]}"
+            keys.append(k)
+            if k not in done:
+                rows.append(e)
+        mapping = _real_map()
+        idx = {}
+        for tok, v in mapping.items():
+            if isinstance(v, str) and len(v) >= 4 and "\n" not in v:
+                m = MS.re.match(r"\w+", v)
+                if m:
+                    idx.setdefault(m.group(), []).append((v, tok))
+        words = _dictionary()
+        model, found = {}, {}
+        for e in rows:
+            conv = e.get("conv")
+            for b in e.get("blocks", []):
+                t = b.get("text") or ""
+                own = b.get("role") == "assistant (tool call)"
+                for w in set(MS.re.findall(r"\w+", t)):
+                    for v, tok in idx.get(w, ()):
+                        if v not in t or not MS.re.search(r"(?<![\w@.])" + MS.re.escape(v) + r"(?![\w@])", t):
+                            continue
+                        if own:
+                            model.setdefault(conv, set()).add(tok)
+                        elif tok not in model.get(conv, ()):
+                            found[tok] = _shape(v, words)
+        promoted = set(st.get("promoted") or [])
+        new = [t for t, sh in found.items() if sh in ("names-list word", "unknown") and len(mapping[t]) >= 4]
+        promoted |= set(new)
+        # what level 5 would mask beyond what was masked (counted only)
+        lvl5 = 0
+        try:
+            mres, kres = MS.setup({}, "strict")
+            for e in rows:
+                for b in e.get("blocks", []):
+                    if b.get("role") == "assistant (tool call)":
+                        continue
+                    t = b.get("text") or ""
+                    lvl5 += len(MS.TOKEN_RE.findall(MS.mask_auto(t, {}, {}, mres, kres))) - len(MS.TOKEN_RE.findall(t))
+            MS.setup(_global_config(), _global_config().get("level", "standard"))
+        except Exception:
+            pass
+        by_shape = {}
+        for sh in found.values():
+            by_shape[sh] = by_shape.get(sh, 0) + 1
+        res = {"t": int(time.time()), "requests": len(rows), "found": len(found), "promoted": len(new),
+               "by_shape": by_shape, "level5_more": max(lvl5, 0)}
+        st.update({"last": res["t"], "promoted": sorted(promoted), "done": keys})
+        tmp = RECHECK + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, RECHECK)
+        fd = os.open(SUMMARY_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": res["t"], "recheck": res}) + "\n")
+        _log(f"recheck: {res['requests']} request(s), {res['found']} value(s) found in the clear, {res['promoted']} now masked")
+        return res
+
+
 # ───────────────────────── decoys: made-up people to measure the miss rate ─────────────────────────
 DECOYS = os.path.join(HOME, "decoys.json")
 DECOY_LOG = os.path.join(HOME, "decoy.jsonl")
@@ -2555,7 +2667,9 @@ def report_data(days=7, since=None, until=None):
     now = time.time()
     start = since if since is not None else now - days * 86400
     end = until if until is not None else now + 1
-    allrows = _read_jsonl(SUMMARY_LOG)
+    every_row = _read_jsonl(SUMMARY_LOG)
+    rech = [x["recheck"] for x in every_row if x.get("recheck") and start <= (x.get("t") or 0) < end]
+    allrows = [x for x in every_row if not x.get("recheck")]
     inp = [x for x in allrows if start <= (x.get("t") or 0) < end]
     sent = _read_jsonl(SENT)
     sent_first = min((e.get("t") or 0 for e in sent), default=None)
@@ -2639,6 +2753,10 @@ def report_data(days=7, since=None, until=None):
             row[1] += miss
     chain = chain_verify()
     return {"totals": totals, "misses": misses, "computer": computer, "coverage": cov, "decoys": dec, "chain": chain,
+            "recheck": {"runs": len(rech), "found": sum(r.get("found", 0) for r in rech),
+                        "promoted": sum(r.get("promoted", 0) for r in rech),
+                        "level5_more": sum(r.get("level5_more", 0) for r in rech),
+                        "by_shape": _sum_dicts(r.get("by_shape") for r in rech)},
             "breakdowns": {"tool": tool, "project": project, "project_unknown": project_unknown,
                            "session": session, "conversation": convs}}
 
@@ -2750,6 +2868,16 @@ def report_html(days=7, since=None, until=None):
         "not leaks; \"names-list word\" and \"unknown\" may be personal data.</p>",
         (f"<p>Tokens explained by neither rule (look them up with <code>shushkit show</code>): "
          f"{esc(', '.join(alarm['tokens'][:50]))}</p>" if alarm["tokens"] else ""),
+        "<h2>Found late by the recheck</h2>",
+        (f"<p>{R['recheck']['runs']} daily recheck(s): {R['recheck']['found']} known value(s) had gone out in the clear "
+         f"({', '.join(f'{v} {k}' for k, v in sorted(R['recheck']['by_shape'].items())) or 'none'}); "
+         f"{R['recheck']['promoted']} look like a person; " + ("the last check masks them from now on. "
+         if _global_config().get("recheck_mask") else "with <code>\"recheck_mask\": true</code> the last check would mask "
+         "them from now on (off). ") +
+         f"Level 5 would have masked {R['recheck']['level5_more']} more item(s) (IDs, hashes; counted, not added).</p>"
+         if R["recheck"]["runs"] else "<p class='n'>The daily recheck hasn't run in this period.</p>"),
+        "<p class='n'>The recheck reads only what was sent, which is already masked: it can find values that went out "
+        "in the clear and are known now, not values nobody has recognised yet.</p>",
         "<h2>Decoys: the miss rate on values you planted</h2>",
         (table(["", "count"], [["decoy values seen going out", R["decoys"]["seen"]], ["masked", R["decoys"]["masked"]],
                                ["missed (went out in the clear)", R["decoys"]["missed"]]]) +
@@ -3336,6 +3464,12 @@ def main():
             print("Opened the report in the browser." if _open(show_html(n or 20)) else f"Report written to {REPORT}")
         else:
             show(n or 3)
+    elif cmd == "recheck":                              # run by the service once a day; by hand too
+        r = recheck()
+        print(f"{r['requests']} request(s) re-read: {r['found']} known value(s) had gone out in the clear, "
+              f"{r['promoted']} look like a person (" + ("masked from here on" if _global_config().get("recheck_mask") else
+              "masked from here on only with \"recheck_mask\": true in ~/.shushkit/config.json") +
+              f"); level 5 would mask {r['level5_more']} more (counted only).")
     elif cmd == "summarize":                            # run by the gateway, in its own process
         summarize()
     elif cmd == "verify":
