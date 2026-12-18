@@ -159,6 +159,67 @@ _WRITERS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 _FILE_TOOLS = _WRITERS | {"Read", "Grep", "Glob"}
 
 
+_NEVER = float("inf")
+
+
+class _Ranked(MS.Learned):
+    """The learned matcher, plus when each form it looks for was learned (a rank in a list that only grows and
+    outlives restarts). With that, text already checked against everything up to rank n needs checking only
+    against forms ranked n or later: same rules, a fraction of the work."""
+
+    def __init__(self, rev, rank):
+        super().__init__(rev)
+        self.rank, self.first, self.tail_first, self._cur = rank, {}, {}, 0
+        self._since_key, self._since_new = None, []
+
+    def _add(self, v, old=False):
+        self._cur = self.rank(v)
+        tails = set(self.tails)
+        super()._add(v, old)
+        for t in self.tails - tails:
+            self.tail_first[t] = min(self.tail_first.get(t, _NEVER), self._cur)
+
+    def _index(self, v):
+        super()._index(v)
+        for form in dict.fromkeys((v, MS.unicodedata.normalize("NFC", v), MS.unicodedata.normalize("NFD", v))):
+            if self._cur < self.first.get(form, _NEVER):
+                self.first[form] = self._cur
+
+    def spans_since(self, text, since, most=300):
+        """What spans() finds, from forms ranked `since` or later only. None when there are too many of them
+        for this to be quicker (the caller then checks everything)."""
+        if len(self.rev) != self.n:
+            for i, v in enumerate(list(self.rev)[self.n:], self.n):
+                self._add(v, i < self.old)
+            self.n = len(self.rev)
+        if self._since_key != (since, len(self.first), len(self.tail_first)):
+            self._since_key = (since, len(self.first), len(self.tail_first))
+            self._since_new = [f for f, r in self.first.items() if r >= since]
+        new = self._since_new
+        if len(new) > most:
+            return None
+        out = []
+        word = MS.re.compile(r"\w")
+        for v in new:
+            key = MS.re.match(r"\w+|\W", v).group()
+            i = text.find(v)
+            while i >= 0:
+                # spans() looks only where a word (or a single other character) starts, and only at forms
+                # filed under that word: the same here
+                if i == 0 or not word.match(text[i]) or not word.match(text[i - 1]):
+                    tok = MS.re.match(r"\w+|\W", text[i:i + 400]).group()
+                    e = i + len(v)
+                    if key in (MS._stems(tok) if self.script else (tok,)) and not (
+                            v[-1].isalnum() and e < len(text) and text[e].isalnum()
+                            and text[e].isascii() == v[-1].isascii() and not MS._particle_at(text, e)):
+                        out.append((i, e))
+                i = text.find(v, i + 1)
+        tails = {t for t, r in self.tail_first.items() if r >= since}
+        if tails:
+            out += [m.span(1) for m in MS._TAIL.finditer(text) if m.group(1) in tails]
+        return out
+
+
 class Masker:
     def __init__(self, cfg, path=None, identity=None):
         self.cfg = cfg
@@ -175,7 +236,8 @@ class Masker:
         # the last check: every value masked anywhere so far (logs, MCP, earlier requests) is caught if it
         # is about to leave as it is, even where the detectors didn't see it this time
         self.every = every
-        self.net = MS.Learned(self.every)
+        self.seq, self.synced, self.top = {}, 0, None    # token -> rank, for the last check (see _Ranked)
+        self.net = _Ranked(self.every, self._rank)
         self.promoted = _promoted_matcher(self.mapping) if cfg.get("recheck_mask") else None   # off by default
         self.lock = threading.RLock()
         self.masked_values = self.images = self.caught = 0
@@ -200,6 +262,12 @@ class Masker:
         # a word an older version masked by mistake must not stay masked for ever
         self.db.execute("create table if not exists known (tok text, fp blob, primary key (tok, fp))")
         self.db.execute("delete from known where fp != ?", (self.salt,))
+        # the last check's progress, kept over restarts: the rank of every known value (by token, never the
+        # value), and for each remembered text how far down that list it has been checked
+        self.db.execute("create table if not exists seq (i integer primary key, tok text unique)")
+        self.db.execute("create table if not exists checked (k blob primary key, n integer, t integer)")
+        self.db.execute("delete from checked where t < ?", (int(time.time()) - 60 * 86400,))
+        self.seq = {tok: i for i, tok in self.db.execute("select i, tok from seq")}
         self.rev = MS.current({self.mapping[t]: t for (t,) in self.db.execute("select tok from known") if t in self.mapping})
         self.db.commit()
         self.hot = {}
@@ -278,6 +346,7 @@ class Masker:
             return t
         k = self._k("t", t)
         got = self._get(k)
+        top = self._sync_seq()
         if got is None:
             before, known = len(self.mapping), len(self.rev)
             got = MS.mask_auto(t, self.mapping, self.rev, self.mask_res, self.keep_res)
@@ -289,23 +358,53 @@ class Masker:
                                     [(v, self.salt) for v in list(self.rev.values())[known:]])
             # unchanged text is remembered as a marker: the memo never holds raw text
             self._put(k, "\0same" if got == t else got)
-        elif self.fresh.get(k) != len(self.every):
-            # remembered from before values learned since then: Claude Code sends the whole conversation
-            # again every turn, so an old text must not go out with a value we now know in the clear
-            base = t if got == "\0same" else got
-            again, n = self._last_check(base)
-            if n:
-                got = again
-                self._put(k, got)
+        else:
+            done = self.fresh.get(k)
+            if done is None:
+                row = self.db.execute("select n from checked where k=?", (k,)).fetchone()
+                done = row[0] if row else None
+            if done != top:
+                # remembered from before values learned since then: Claude Code sends the whole conversation
+                # again every turn, so an old text must not go out with a value we now know in the clear
+                base = t if got == "\0same" else got
+                again, n = self._last_check(base, since=done if done is not None and done < top else None)
+                if n:
+                    got = again
+                    self._put(k, got)
         if len(self.fresh) > 50000:
             self.fresh.clear()
-        self.fresh[k] = len(self.every)
+        if self.fresh.get(k) != top:
+            self.fresh[k] = top
+            self.db.execute("insert or replace into checked values (?,?,?)", (k, top, int(time.time())))
         return t if got == "\0same" else got
 
-    def _last_check(self, t):
-        """Values masked before must not leave in the clear. Returns (text, how many were caught)."""
+    def _rank(self, v):
+        tok = self.every.get(v)
+        if tok not in self.seq:
+            self._sync_seq()
+        return self.seq.get(tok, _NEVER)
+
+    def _sync_seq(self):
+        """Give every value known by now a rank (new ones at the end). Returns how many ranks there are."""
+        if self.top is None:
+            self.top = max(self.seq.values(), default=-1) + 1
+        if len(self.every) != self.synced:
+            new = [tok for tok in list(self.every.values())[self.synced:] if tok not in self.seq]
+            if new:
+                rows = [(self.top + j, tok) for j, tok in enumerate(dict.fromkeys(new))]
+                self.db.executemany("insert or ignore into seq values (?,?)", rows)
+                self.seq.update({tok: i for i, tok in rows})
+                self.top += len(rows)
+            self.synced = len(self.every)
+        return self.top
+
+    def _last_check(self, t, since=None):
+        """Values masked before must not leave in the clear. Returns (text, how many were caught). `since`: the
+        text was already checked against every value ranked below it."""
         scan = MS.TOKEN_RE.sub(lambda m: "⟦" + " " * (len(m.group()) - 2) + "⟧", t)
-        found = self.net.spans(scan) + ([m.span() for m in self.promoted.finditer(scan)] if self.promoted else [])
+        found = self.net.spans_since(scan, since) if since is not None and not self.promoted else None
+        if found is None:
+            found = self.net.spans(scan) + ([m.span() for m in self.promoted.finditer(scan)] if self.promoted else [])
         spans = sorted((s, e) for s, e in found
                        if "⟦" not in scan[s:e] and not any(r.search(t[s:e]) for r in self.keep_res)
                        and (self.tier >= 3 or MS._contact(scan[s:e])))
@@ -1379,8 +1478,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 38
-VERSION = "0.21.1"                                       # the plugin's version: the same in plugin.json
+GENERATION = 39
+VERSION = "0.21.2"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
@@ -2344,7 +2443,9 @@ def recheck():
             fd = os.open(SUMMARY_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"t": res["t"], "recheck": res}) + "\n")
-        _log(f"recheck: {res['requests']} request(s), {res['found']} value(s) found in the clear, {res['promoted']} now masked")
+        _log(f"recheck: {res['requests']} request(s), {res['found']} value(s) found in the clear, {res['promoted']} look like "
+             f"a person" + (" (masked from now on)" if _global_config().get("recheck_mask") else
+                            " (not masked: recheck_mask is off)"))
         return res
 
 
