@@ -137,6 +137,14 @@ def _port(cfg=None):
     return int(os.environ.get("SHUSHKIT_PORT") or (cfg or _global_config()).get("gateway_port") or DEFAULT_PORT)
 
 
+def _git_config(key):
+    try:
+        v = subprocess.run(["git", "config", "--global", key], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        v = ""
+    return [v] if v else []
+
+
 def _self_identity():
     """Your own git name is not a customer's: the agent needs it for git and gh commands. Your email is
     masked like any other: commits take it from git config, not from the AI."""
@@ -243,7 +251,8 @@ class Masker:
         self.mask_res, self.keep_res = MS.setup(cfg, self.level)
         self.tier = MS.TIER
         # level 4 masks your git name too (gh and git commands then get a token)
-        self.identity = ([] if self.tier >= 4 else _self_identity()) if identity is None else identity
+        self.identity = ([] if self.tier >= 4 or cfg.get("mask_git_name") else _self_identity()) \
+            if identity is None else identity
         self.keep_res = self.keep_res + [MS.re.compile(r"^" + MS.re.escape(v) + r"$", MS.re.I) for v in self.identity]
         self.allow_images = bool(cfg.get("allow_images"))
         self.map_path = os.path.join(HOME, "stream-map.json")
@@ -353,40 +362,67 @@ class Masker:
         return [user]
 
     def _user_setup(self):
-        self.user_on = bool(self.cfg.get("mask_username"))
-        self.user_tok, self.user_rx = None, None
-        if not self.user_on:
-            return
-        import getpass
-        home = os.path.realpath(os.path.expanduser("~"))
-        user = os.path.basename(home) or getpass.getuser()
-        if not user:
-            self.user_on = False
-            return
-        self.user, self.user_tok = user, MS._digest(user)
-        self.mapping[self.user_tok] = user           # so the screen and `shushkit show` can show it
-        alts = [r"(?<=/Users/)", r"(?<=/home/)", r"(?<=\\Users\\)"]
-        pat = "|".join(a + MS.re.escape(user) + r"(?![\w.-])" for a in alts)
-        words = self._username_words(user)
-        if words:
-            pat += "|" + r"(?<![\w.@/-])" + MS.re.escape(user) + r"(?![\w-])"
-        self.user_rx = MS.re.compile(pat)
-        dirs = os.path.dirname(home)                     # a home folder somewhere else (/var/folders/.../zorbquill)
-        if dirs not in ("/Users", "/home"):
-            self.user_rx = MS.re.compile(pat + "|" + r"(?<=" + MS.re.escape(dirs + os.sep) + r")" + MS.re.escape(user) + r"(?![\w.-])")
+        """Your own names, each its own setting (all off): the username in paths (mask_username), your git name
+        (mask_git_name), and handles such as your GitHub login and your email's local part (mask_handles: true
+        for the local part, or a list of handles). Each becomes one token in what is sent; the model's tool
+        calls get the real value back before they run (Claude Code only: its replies are held back for that)."""
+        self.user_tok = self.user_rx = self.user = None
+        self.forms = {}                                  # real value -> token
+        pats = []
+        if self.cfg.get("mask_username"):
+            import getpass
+            home = os.path.realpath(os.path.expanduser("~"))
+            user = os.path.basename(home) or getpass.getuser()
+            if user:
+                self.user, self.user_tok = user, MS._digest(user)
+                self.forms[user] = self.user_tok
+                alts = [r"(?<=/Users/)", r"(?<=/home/)", r"(?<=\\Users\\)"]
+                pat = "|".join(a + MS.re.escape(user) + r"(?![\w.-])" for a in alts)
+                if self._username_words(user):
+                    pat += "|" + r"(?<![\w.@/-])" + MS.re.escape(user) + r"(?![\w-])"
+                dirs = os.path.dirname(home)             # a home folder somewhere else (/var/folders/.../zorbquill)
+                if dirs not in ("/Users", "/home"):
+                    pat += "|" + r"(?<=" + MS.re.escape(dirs + os.sep) + r")" + MS.re.escape(user) + r"(?![\w.-])"
+                pats.append(pat)
+        others = []
+        if self.cfg.get("mask_git_name"):
+            others += [v for v in _git_config("user.name") if len(v) >= 3]
+        h = self.cfg.get("mask_handles")
+        if h:
+            others += [x for x in _git_config("user.email") for x in [x.split("@")[0]] if x]
+            others += [x.strip() for x in (h if isinstance(h, list) else []) if isinstance(x, str) and x.strip()]
+        for v in dict.fromkeys(others):
+            if v in self.forms or not self._username_words(v) and " " not in v:
+                continue                                 # an ordinary word (admin, dev): it would hide too much
+            self.forms[v] = MS._digest(v)
+            pats.append(r"(?<![\w.@-])" + MS.re.escape(v) + r"(?![\w-])")    # also in a URL: github.com/<login>/
+        self.user_on = bool(self.forms)
+        if self.user_on:
+            for v, tok in self.forms.items():
+                self.mapping[tok] = v                    # so the screen and `shushkit show` can show it
+            self.restore = {tok: v for v, tok in self.forms.items()}
+            self.user_rx = MS.re.compile("|".join(f"(?:{p})" for p in pats))
 
     def username_token(self):
         return self.user_tok
 
     def mask_username(self, t):
-        return self.user_rx.sub(self.user_tok, t) if self.user_on and isinstance(t, str) and self.user in t else t
+        if not self.user_on or not isinstance(t, str) or not any(v in t for v in self.forms):
+            return t
+        return self.user_rx.sub(lambda m: self.forms.get(m.group(), m.group()), t)
 
     def restore_username(self, obj):
-        """Tool arguments from the model: the username token back to the real name, at any depth."""
+        """Tool arguments from the model: each of your names' tokens back to the real value, at any depth."""
         if not self.user_on:
             return obj
         if isinstance(obj, str):                         # as written, and as written inside a JSON string
-            return obj.replace(self.user_tok, self.user).replace(json.dumps(self.user_tok)[1:-1], self.user)
+            for tok, v in self.restore.items():
+                if tok in obj:
+                    obj = obj.replace(tok, v)
+                esc = json.dumps(tok)[1:-1]
+                if esc in obj:
+                    obj = obj.replace(esc, json.dumps(v)[1:-1])
+            return obj
         if isinstance(obj, list):
             return [self.restore_username(x) for x in obj]
         if isinstance(obj, dict):
@@ -1600,8 +1636,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 43
-VERSION = "0.23.0"                                       # the plugin's version: the same in plugin.json
+GENERATION = 44
+VERSION = "0.24.0"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):

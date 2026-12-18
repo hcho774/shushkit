@@ -44,7 +44,7 @@ class Up(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         seen.append(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0))))
         tok = replies[0]
-        args = {"command": f"ls {tok['path']}/projects && cat {tok['path']}/notes.txt"}
+        args = {"command": tok.get("command") or f"ls {tok['path']}/projects && cat {tok['path']}/notes.txt"}
         evs = [{"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "content": [],
                                                       "model": "m", "usage": {"input_tokens": 1, "output_tokens": 1}}},
                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
@@ -154,6 +154,43 @@ def nested(a):
     return a
 g.terminate()
 g.wait()
+
+# your git name and handles (0.24.0): each its own setting, off by default, restored the same way
+NAME, HANDLE, LOCAL, OTHER = "Quillon Varga-Tesh", "qvtesh-dev", "zq.vargatesh", "someone@other.example"
+open(os.path.join(home, ".gitconfig"), "w").write(f"[user]\n\tname = {NAME}\n\temail = {LOCAL}@mail.example\n")
+note = f"Commits by {NAME}; the repo is github.com/{HANDLE}/app; on the forum I'm {LOCAL}; write to {OTHER}."
+msgs3 = [{"role": "user", "content": note}]
+replies[:] = [{"path": "?"}]
+g = start()
+send(msgs3)
+sent = json.dumps(seen[-1], ensure_ascii=False)
+check("mask_username alone: the git name and handles go as they are", NAME in sent and HANDLE in sent and LOCAL in sent)
+g.terminate()
+g.wait()
+json.dump({"mask_git_name": True, "mask_handles": [HANDLE]}, open(os.path.join(home, ".shushkit", "config.json"), "w"))
+g = start()
+send(msgs3)
+sent = json.dumps(seen[-1], ensure_ascii=False)
+check("git name, handle and email local part masked", NAME not in sent and HANDLE not in sent and LOCAL not in sent, sent[:400])
+txt = seen[-1]["messages"][0]["content"]
+toks = re.findall(r"⟦[A-Z]+-[A-Z]+-[0-9a-f]{8}⟧", txt)
+check("…each its own token", len(toks) == 4 and len(set(toks)) == 4, (toks, txt))
+if len(toks) == 4:
+    t_name, t_handle, t_local, t_other = toks
+    replies[:] = [{"path": "?", "command": f'git log --author="{t_name}" && gh repo view {t_handle}/app && echo {t_local} {t_other}'}]
+    args = tool_args(send(msgs3))
+    check("tool call: git name, handle and local part back to the real ones", args and args["command"] ==
+          f'git log --author="{NAME}" && gh repo view {HANDLE}/app && echo {LOCAL} {t_other}', args)
+    check("…another person's email stays a token", args and t_other in args["command"])
+    msgs4 = msgs3 + [{"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": args}]},
+                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": f"commit 1 by {NAME}"}]}]
+    send(msgs4)
+    resent = seen[-1]["messages"][1]["content"][0]["input"]["command"]
+    check("next turn: the call is resent as the model wrote it", resent ==
+          f'git log --author="{t_name}" && gh repo view {t_handle}/app && echo {t_local} {t_other}', resent)
+    check("next turn: the git name in the tool result is masked", NAME not in json.dumps(seen[-1]["messages"][2], ensure_ascii=False))
+g.terminate()
+g.wait()
 spec = __import__("importlib.util").util.spec_from_file_location("gw", GWPY)
 os.environ.update(HOME=home, USER=USER, LOGNAME=USER)
 GW = __import__("importlib.util").util.module_from_spec(spec)
@@ -164,6 +201,7 @@ r = m.restore_username({"file_path": f"{tpath}/a.json", "content": json.dumps({"
                         "deep": {"p": [tpath + "/y"]}})
 check("nested and JSON-in-string arguments restored", USER in r["file_path"] and USER in r["content"] and
       USER in r["deep"]["p"][0] and t not in json.dumps(r), r)
+check("a handle that is an ordinary word isn't masked", "admin" not in GW.Masker({"mask_handles": ["admin"]}, identity=[]).forms)
 check("a username that is an ordinary word is masked only inside paths",
       GW.Masker({"mask_username": True}, identity=[])._username_words("admin") == [])
 print(f"\n{_p} passed, {_f} failed")

@@ -175,20 +175,27 @@ user can't change: email them to someone else, append them to a repository you p
 refuses force-pushes, or to write-once storage. Then a rewrite shows up as a checkpoint that doesn't match.
 Shushkit doesn't do this for you.
 
-## Your username in paths (off by default)
+## Your own names (off by default)
 
-With `"mask_username": true` in `~/.shushkit/config.json`, Claude Code's requests carry a token instead of your
-login name in your home folder's path (`/Users/<token>/...`), and instead of the bare name too unless it is an
-ordinary word (admin, dev, test...). When the model calls a tool, the gateway puts the real name back into the
-arguments before Claude Code runs it, and next turn resends the call as the model wrote it, so the model only
-ever sees the token. What it doesn't do or can break:
-- **Codex**: not covered; its requests keep the name (its replies pass through unchanged, so there is no safe
-  place to put the name back).
+Three settings in `~/.shushkit/config.json`, each off until you turn it on:
+- `"mask_username": true`: your login name in your home folder's path (`/Users/<token>/...`), and the bare name
+  too unless it is an ordinary word (admin, dev, test...).
+- `"mask_git_name": true`: your git name (`git config --global user.name`), which is otherwise kept readable so
+  the agent can use git and gh.
+- `"mask_handles": true`: your email's local part (from git config); or a list, such as your GitHub logins:
+  `"mask_handles": ["octo-you"]` (the local part is added). Also inside URLs (`github.com/<token>/repo`).
+  Handles that are ordinary words are left alone.
+
+Each becomes its own token in what Claude Code sends. When the model calls a tool, the gateway puts the real
+values back into the arguments before Claude Code runs it, and next turn resends the call as the model wrote
+it, so the model only ever sees tokens. What it doesn't do or can break:
+- **Codex**: not covered; its requests keep these names. Putting them back would mean rewriting the tool calls
+  in Codex's reply stream, and that hasn't been tested against Codex, so it isn't done.
 - Text the model writes for you to copy (a command in its answer) shows the token; Claude Code's screen hook
-  shows the real path, a copy from elsewhere may not.
-- Your name elsewhere is not this setting: a GitHub username, a git author line, an email. Those are masked by
-  the usual rules (level 4 masks your git name).
-- Turning it on or off changes the system prompt once, so the next request isn't served from the prompt cache.
+  shows the real value, a copy from elsewhere may not.
+- A file the agent writes gets the real values (a tool's arguments are restored whole, file contents included).
+- Your full email address is masked by the usual rules whatever these say, and stays a token in tool calls.
+- Turning one on or off changes the system prompt once, so the next request isn't served from the prompt cache.
 - A file or MCP server that receives the real path gets the real path; only the model doesn't.
 
 ## The daily recheck
