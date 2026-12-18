@@ -56,6 +56,7 @@ things, for example a name it doesn't know in plain prose. `/shushkit:show` show
 | `/shushkit:private add <folder>` | the AI can't read, search or edit that folder at all |
 | `/shushkit:mcp protect` | other AI apps (Claude Desktop, Cursor, Windsurf, VS Code): their MCP servers — Slack, databases, drives — go through the masking proxy |
 | `/shushkit:codex on` | Codex (the CLI and the ChatGPT app) goes through the same gateway: its requests are masked too |
+| `/shushkit:rollback [version]` | back to a release kept on this computer, without stopping the gateway; `forward` returns |
 
 Under each reply: `🔒 Shushkit level 3 · 12 value(s) masked in this conversation · ⛔ 2 read(s) of a
 private folder blocked`, or a warning when the session isn't protected.
@@ -200,6 +201,16 @@ level 5 would have masked; the report shows them under "found late by the rechec
 default, since it changes what is sent). It reads only what was sent, which is already masked, so it can find
 values that went out in the clear and are known now, never values nobody has recognised yet; seeing more would
 mean keeping unmasked text, which Shushkit doesn't do. It uses no model and no network.
+
+## Going back to an earlier release
+
+Each release Shushkit installs is kept in `~/.shushkit/versions` (the last four, from 0.21.1 on), so going back
+needs no network. `shushkit rollback` lists them; `shushkit rollback 0.21.2` puts that release in place and hands
+the port over to it the same way an update does: the new gateway listens before the old one stops, and the old
+one finishes what it was answering, so no request is refused or cut. The release stays pinned (plugin updates
+and new sessions don't replace it) until `shushkit rollback forward`, which returns to the newest kept release.
+The `rollback` command always runs from the installed plugin, so it works even when the release you went back
+to is older than the command.
 
 ## MCP config files and the secrets in them
 

@@ -33,6 +33,8 @@ It holds no credentials: your own login or API key is forwarded as is. It listen
     shushkit codex [on|off]       Codex (CLI and the ChatGPT app) through the gateway too
     shushkit mcp [protect|unprotect]   the MCP servers of Claude Desktop, Cursor, Windsurf and VS Code:
                                    list them, or route them all through the masking proxy (Slack, DBs, …)
+    shushkit rollback [VERSION | forward]   go back to a release kept on this computer, with no downtime,
+                                   and stay there until `forward`; without an argument, list them
     shushkit statusline           one line for Claude Code's status line (see the README)
     shushkit serve                run in the foreground
 
@@ -1329,13 +1331,13 @@ def serve(port=None, upstream=None, after=None):
             Handler.current_masker()
         except Exception:
             pass                                         # a broken config: requests will say so
-    if after:
-        warm()                                           # a handover: ready before it takes any request
-    if after:
+    def ready():                                         # for whoever started this one: the old one may stop now
         try:
             open(os.path.join(HOME, f"gateway.ready.{os.getpid()}"), "w").close()
         except OSError:
             pass
+    if after:
+        warm()                                           # a handover: ready before it takes any request
     end = time.time() + (20 if after else 3)
     while True:
         try:
@@ -1344,16 +1346,16 @@ def serve(port=None, upstream=None, after=None):
         except OSError as e:
             if e.errno != errno.EADDRINUSE:
                 raise
+            if after:
+                ready()                                  # it doesn't share the port: it must step aside first
             if time.time() > end:
                 st = status(addr[1], timeout=1)
                 _log("gateway already running (pid %s): this one exits" % (st or {}).get("pid") if st else
                      f"port {addr[1]} is taken by another program: gateway not started")
                 return
             time.sleep(0.02)
-    try:
-        os.remove(os.path.join(HOME, f"gateway.ready.{os.getpid()}"))
-    except OSError:
-        pass
+    if after:
+        ready()
     try:
         with open(PIDFILE, "w") as f:
             f.write(str(os.getpid()))
@@ -1478,8 +1480,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 39
-VERSION = "0.21.2"                                       # the plugin's version: the same in plugin.json
+GENERATION = 40
+VERSION = "0.22.0"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
@@ -1567,25 +1569,43 @@ def ensure(now=False):
                 _log("gateway is busy (holds the port, slow to answer): leaving it alone")
                 return None
             _kill_hung()
-        cmd = [sys.executable, os.path.realpath(__file__), "serve"] + (["--after", str(st["pid"])] if st else [])
-        with open(os.path.join(HOME, "gateway.log"), "a") as log:
-            new = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                                   cwd=os.path.expanduser("~"))
-        if st:
-            ready = os.path.join(HOME, f"gateway.ready.{new.pid}")
-            for _ in range(200):                         # the new one has loaded and waits for the port
-                if os.path.exists(ready) or new.poll() is not None:
-                    break
-                time.sleep(0.05)
-            _stop(st)
-        for _ in range(200):
+        return _start_gateway(st, os.path.realpath(__file__))
+
+
+def _pidfile():
+    try:
+        with open(PIDFILE) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _start_gateway(st, script):
+    """Start the gateway in `script`. With `st` (the one answering now) the new one listens on the same port
+    first, then the old one is told to stop and finishes what it was answering: no request is refused."""
+    cmd = [sys.executable, script, "serve"] + (["--after", str(st["pid"])] if st else [])
+    with open(os.path.join(HOME, "gateway.log"), "a") as log:
+        new = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                               cwd=os.path.expanduser("~"))
+    if st:
+        ready = os.path.join(HOME, f"gateway.ready.{new.pid}")
+        for _ in range(400):                         # the new one has loaded and listens on the port too
+            if os.path.exists(ready) or new.poll() is not None or _pidfile() == new.pid:
+                break                                    # (a release before 0.22.0 only takes over gateway.pid)
             time.sleep(0.05)
-            st = status(timeout=0.5)
-            if st and st.get("pid") == new.pid:
-                return st
-            if new.poll() is not None:
-                return status()
-        return status()
+        try:
+            os.remove(ready)
+        except OSError:
+            pass
+        _stop(st)
+    for _ in range(200):
+        time.sleep(0.05)
+        st = status(timeout=0.5)
+        if st and st.get("pid") == new.pid:
+            return st
+        if new.poll() is not None:
+            return status()
+    return status()
 
 
 # ───────────────────────── background service (macOS) ─────────────────────────
@@ -1765,6 +1785,119 @@ def archive_release(src=None):
     except OSError:
         shutil.rmtree(dst + f".tmp{os.getpid()}", ignore_errors=True)
         return None
+
+
+PIN = os.path.join(HOME, "pinned.json")                  # a rollback: the release to stay on until `forward`
+
+
+def _kept():
+    """{version: (generation, folder, saved)} for each release kept in ~/.shushkit/versions."""
+    out = {}
+    try:
+        names = os.listdir(VERSIONS)
+    except OSError:
+        return out
+    for v in names:
+        d = os.path.join(VERSIONS, v)
+        try:
+            with open(os.path.join(d, "release.json")) as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if _release_of(d) == (meta.get("version"), meta.get("generation")):
+            out[v] = (meta["generation"], d, meta.get("saved"))
+    return out
+
+
+def pinned():
+    try:
+        with open(PIN) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _install(src):
+    """Copy a kept release into ~/.shushkit/cli, the gateway last (it marks the release). Each file is replaced
+    whole, never half-written."""
+    cli = os.path.join(HOME, "cli")
+    os.makedirs(cli, exist_ok=True)
+    for fn in _RELEASE_FILES[1:] + _RELEASE_FILES[:1]:
+        q = os.path.join(src, fn)
+        if os.path.isdir(q):
+            tmp = os.path.join(cli, fn + ".new")
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(q, tmp)
+            old = os.path.join(cli, fn + ".old")
+            shutil.rmtree(old, ignore_errors=True)
+            if os.path.exists(os.path.join(cli, fn)):
+                os.replace(os.path.join(cli, fn), old)
+            os.replace(tmp, os.path.join(cli, fn))
+            shutil.rmtree(old, ignore_errors=True)
+        elif os.path.exists(q):
+            shutil.copy2(q, os.path.join(cli, fn + ".tmp"))
+            os.replace(os.path.join(cli, fn + ".tmp"), os.path.join(cli, fn))
+
+
+def _switch_to(src, gen):
+    """Put a kept release in place and hand the port over to it. The service's supervisor restarts itself on
+    the new files by itself; the handover is done here, because an older release never replaces a newer one."""
+    _install(src)
+    script = os.path.join(HOME, "cli", "shushkit-gateway.py")
+    with open(os.path.join(HOME, "ensure.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = status(timeout=3)
+        if st and st.get("generation") == gen:
+            return st
+        _log(f"rollback: handing the gateway over to generation {gen}")
+        return _start_gateway(st, script)
+
+
+def rollback(target=None):
+    kept, cur = _kept(), _release_of(os.path.join(HOME, "cli"))
+    pin = pinned()
+    if not target:
+        if not kept:
+            print("No releases kept yet (they are kept from 0.21.1 on, as they are installed).")
+        for v, (g, _, saved) in sorted(kept.items(), key=lambda kv: kv[1][0], reverse=True):
+            print(f"  {v:10} generation {g:<4} kept {_day(saved)}" + ("   ← running" if (v, g) == cur else ""))
+        if pin:
+            print(f"Pinned to {pin['version']} by a rollback: `shushkit rollback forward` goes back to the newest.")
+        return 0
+    if target in ("forward", "--forward"):
+        if not pin:
+            print("Not rolled back: nothing to do.")
+            return 0
+        newest = max(kept.items(), key=lambda kv: kv[1][0]) if kept else None
+        if not newest:
+            print("No kept release to go forward to.")
+            return 1
+        os.remove(PIN)
+        st = _switch_to(newest[1][1], newest[1][0])
+        _log(f"rollback: forward to {newest[0]}, unpinned")
+        ok = st and st.get("generation") == newest[1][0]
+        print(f"Back on {newest[0]}." if ok else f"Files are back on {newest[0]}; the gateway hasn't switched yet "
+              "(see ~/.shushkit/gateway.log).")
+        return 0 if ok else 1
+    if target not in kept:
+        print(f"{target} isn't kept on this computer. Kept: {', '.join(sorted(kept)) or 'none'}.")
+        return 1
+    gen, src, _ = kept[target]
+    if (target, gen) == cur:
+        print(f"Already on {target}.")
+        return 0
+    archive_release()                                    # the one running now stays available
+    with open(PIN + ".tmp", "w") as f:
+        json.dump({"version": target, "generation": gen, "from": cur[0], "t": int(time.time())}, f)
+    os.replace(PIN + ".tmp", PIN)
+    st = _switch_to(src, gen)
+    _log(f"rollback: to {target} (generation {gen}), pinned until `shushkit rollback forward`")
+    ok = st and st.get("generation") == gen
+    fwd = os.path.join(VERSIONS, cur[0], "shushkit-gateway.py") if cur[0] in _kept() else None
+    print((f"Rolled back to {target}; it stays until `shushkit rollback forward`." if ok else
+           f"Files are on {target}, but the gateway hasn't switched yet (see ~/.shushkit/gateway.log).") +
+          (f"\n{target} may not know `rollback`; then go forward with: python3 {fwd} rollback forward" if fwd else ""))
+    return 0 if ok else 1
 
 
 def supervise():
@@ -4010,6 +4143,8 @@ def main():
               f"); level 5 would mask {r['level5_more']} more (counted only).")
     elif cmd == "summarize":                            # run by the gateway, in its own process
         summarize()
+    elif cmd == "rollback":
+        sys.exit(rollback(rest[0] if rest else None))
     elif cmd == "verify":
         v = chain_verify()
         if not v["count"] and v["ok"]:
@@ -4127,6 +4262,8 @@ def main():
         codex()
         if service_wanted():
             print("  background service:", "running (restarts the gateway if it stops)" if service_running() else "not running")
+        if pinned():
+            print(f"  rolled back to {pinned()['version']}: updates wait until `shushkit rollback forward`")
     else:
         print(__doc__)
 

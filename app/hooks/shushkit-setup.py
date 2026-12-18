@@ -40,8 +40,10 @@ try:
             return True
         return False
 
-    # copy the bundled scripts to a stable location (keeps the CLI fresh across plugin updates)
-    if _release(lib)[0] >= 0 and _release(lib) >= _release(cli):
+    # copy the bundled scripts to a stable location (keeps the CLI fresh across plugin updates), unless a
+    # rollback pinned the release (`shushkit rollback forward` lifts it)
+    pinned = os.path.exists(os.path.join(home, ".shushkit", "pinned.json"))
+    if not pinned and _release(lib)[0] >= 0 and _release(lib) >= _release(cli):
         for fn in ("shushkit-mask.py", "shushkit-mcp.py", "mask-rules.json", "names.txt"):
             if os.path.exists(os.path.join(lib, fn)):
                 _put(os.path.join(lib, fn), os.path.join(cli, fn))
@@ -56,6 +58,10 @@ try:
     for tool, script in tools.items():
         launcher = os.path.join(cli, tool)
         want = f'#!/bin/sh\nexec python3 "{cli}/{script}.py" "$@"\n'
+        if tool == "shushkit" and os.path.exists(os.path.join(lib, "shushkit-gateway.py")):
+            # `rollback` always runs from this plugin copy: a release rolled back to may not know the command
+            want = (f'#!/bin/sh\nif [ "$1" = rollback ] && [ -f "{lib}/shushkit-gateway.py" ]; then\n'
+                    f'  exec python3 "{lib}/shushkit-gateway.py" "$@"\nfi\n' + want.split("\n", 1)[1])
         if not os.path.exists(launcher) or open(launcher).read() != want:
             open(launcher, "w").write(want)
             os.chmod(launcher, 0o755)
