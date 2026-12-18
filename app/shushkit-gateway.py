@@ -162,6 +162,7 @@ _FILE_TOOLS = _WRITERS | {"Read", "Grep", "Glob"}
 
 
 _NEVER = float("inf")
+_work = threading.local()                                # what masking one request took, for timing.jsonl
 
 
 class _Ranked(MS.Learned):
@@ -242,6 +243,7 @@ class Masker:
         self.net = _Ranked(self.every, self._rank)
         self.promoted = _promoted_matcher(self.mapping) if cfg.get("recheck_mask") else None   # off by default
         self.lock = threading.RLock()
+        self.pending, self.pend_lock, self.flushing = [], threading.Lock(), False   # the model's words, queued
         self.masked_values = self.images = self.caught = 0
         self.convs = {}
         self.sessions = {}                               # Claude Code session -> what its last request held
@@ -349,7 +351,9 @@ class Masker:
         k = self._k("t", t)
         got = self._get(k)
         top = self._sync_seq()
+        _work.texts = getattr(_work, "texts", 0) + 1
         if got is None:
+            _work.new = getattr(_work, "new", 0) + 1
             before, known = len(self.mapping), len(self.rev)
             got = MS.mask_auto(t, self.mapping, self.rev, self.mask_res, self.keep_res)
             got = self.mask_username(got)
@@ -369,7 +373,12 @@ class Masker:
                 # remembered from before values learned since then: Claude Code sends the whole conversation
                 # again every turn, so an old text must not go out with a value we now know in the clear
                 base = t if got == "\0same" else got
-                again, n = self._last_check(base, since=done if done is not None and done < top else None)
+                since = done if done is not None and done < top else None
+                if since is None:
+                    _work.full = getattr(_work, "full", 0) + 1
+                else:
+                    _work.incr = getattr(_work, "incr", 0) + 1
+                again, n = self._last_check(base, since=since)
                 if n:
                     got = again
                     self._put(k, got)
@@ -514,9 +523,43 @@ class Masker:
         return hmac.new(MS._key(), (f"m{kind}\0{value}").encode("utf-8", "surrogatepass"), hashlib.sha256).digest()
 
     def remember_model(self, kind, value, original="\0model"):
-        """The model wrote this; send it back as is next time (`original`: what it wrote, if we changed it)."""
-        with self.lock:
-            self._put(self._mk(kind, value), original)
+        """The model wrote this; send it back as is next time (`original`: what it wrote, if we changed it).
+        Called while a reply streams: it must not wait for a request being masked, so when the masker is busy
+        it is queued, and written before the next request is masked (or by a helper as soon as it's free)."""
+        with self.pend_lock:
+            self.pending.append((self._mk(kind, value), original))
+        if self.lock.acquire(blocking=False):
+            try:
+                self._flush_model()
+            finally:
+                self.lock.release()
+            return
+        with self.pend_lock:
+            if self.flushing:
+                return
+            self.flushing = True
+
+        def later():
+            try:
+                with self.lock:
+                    self._flush_model()
+            finally:
+                with self.pend_lock:
+                    self.flushing = False
+                if self.pending and self.lock.acquire(blocking=False):
+                    try:
+                        self._flush_model()
+                    finally:
+                        self.lock.release()
+        threading.Thread(target=later, daemon=True).start()
+
+    def _flush_model(self):
+        """Write what the model wrote; the caller holds self.lock."""
+        with self.pend_lock:
+            items, self.pending = self.pending, []
+        if items:
+            for k, v in items:
+                self._put(k, v)
             self.db.commit()
 
     def _from_model(self, kind, value):
@@ -529,38 +572,38 @@ class Masker:
         such a path exists."""
         if name not in _FILE_TOOLS or not isinstance(args, dict) or "⟦" not in json.dumps(args, ensure_ascii=False):
             return args
-        with self.lock:
-            real = lambda m: self.mapping.get(m.group(), m.group())
-            out = dict(args)
-            for k in ("file_path", "path", "notebook_path"):
-                if isinstance(out.get(k), str):
-                    p = MS.TOKEN_RE.sub(real, out[k])
-                    if os.path.exists(p):
-                        out[k] = p
-            if name in _WRITERS:
-                try:
-                    with open(out.get("file_path") or out.get("notebook_path") or "", encoding="utf-8", newline="") as f:
-                        now = f.read()
-                except (OSError, ValueError):
-                    return out
+        # no lock: the map only grows, and a token always means the same value
+        real = lambda m: self.mapping.get(m.group(), m.group())
+        out = dict(args)
+        for k in ("file_path", "path", "notebook_path"):
+            if isinstance(out.get(k), str):
+                p = MS.TOKEN_RE.sub(real, out[k])
+                if os.path.exists(p):
+                    out[k] = p
+        if name in _WRITERS:
+            try:
+                with open(out.get("file_path") or out.get("notebook_path") or "", encoding="utf-8", newline="") as f:
+                    now = f.read()
+            except (OSError, ValueError):
+                return out
 
-                def back(m):
-                    v = self.mapping.get(m.group())
-                    if not v or m.group() in now:
-                        return m.group()
-                    u, a = json.dumps(v, ensure_ascii=False)[1:-1], json.dumps(v)[1:-1]
-                    up = MS.re.sub(r"\\u[0-9a-f]{4}", lambda h: "\\u" + h.group()[2:].upper(), a)
-                    # as it is written in that file: plain, or escaped the way its JSON does it
-                    return next((x for x in (v, u, a, up, u.replace("/", "\\/")) if x in now), m.group())
+            def back(m):
+                v = self.mapping.get(m.group())
+                if not v or m.group() in now:
+                    return m.group()
+                u, a = json.dumps(v, ensure_ascii=False)[1:-1], json.dumps(v)[1:-1]
+                up = MS.re.sub(r"\\u[0-9a-f]{4}", lambda h: "\\u" + h.group()[2:].upper(), a)
+                # as it is written in that file: plain, or escaped the way its JSON does it
+                return next((x for x in (v, u, a, up, u.replace("/", "\\/")) if x in now), m.group())
 
-                def walk(o):
-                    if isinstance(o, str):
-                        return MS.TOKEN_RE.sub(back, o)
-                    if isinstance(o, list):
-                        return [walk(x) for x in o]
-                    return {k: walk(v) for k, v in o.items()} if isinstance(o, dict) else o
-                out = {k: v if k in ("file_path", "notebook_path") else walk(v) for k, v in out.items()}
-            return out
+            def walk(o):
+                if isinstance(o, str):
+                    return MS.TOKEN_RE.sub(back, o)
+                if isinstance(o, list):
+                    return [walk(x) for x in o]
+                return {k: walk(v) for k, v in o.items()} if isinstance(o, dict) else o
+            out = {k: v if k in ("file_path", "notebook_path") else walk(v) for k, v in out.items()}
+        return out
 
     def _any(self, o):
         if isinstance(o, str):
@@ -669,7 +712,10 @@ class Masker:
 
     def responses(self, body, session=None):
         """Mask an OpenAI Responses API body (Codex)."""
+        t = time.time()
         with self.lock:
+            _work.wait, _work.new, _work.full, _work.incr, _work.texts = time.time() - t, 0, 0, 0, 0
+            self._flush_model()
             self.refresh_map()
             caught0 = self.caught
             try:
@@ -702,7 +748,10 @@ class Masker:
 
     def request(self, body, session=None):
         """Mask a Messages API request body (returns a new one)."""
+        t = time.time()
         with self.lock:
+            _work.wait, _work.new, _work.full, _work.incr, _work.texts = time.time() - t, 0, 0, 0, 0
+            self._flush_model()
             self.refresh_map()
             caught0 = self.caught
             try:
@@ -804,15 +853,21 @@ TIMING = os.path.join(HOME, "timing.jsonl")              # what the gateway adde
 TIMING_LIMIT = 2 << 20
 
 
-def _timing(kind, mask_s, reply_s, total_s):
+def _timing(kind, mask_s, reply_s, total_s, size=0, work=None):
+    """Counts only: how long, how big, how many texts were new, checked again in full or only for what is new,
+    and how long it waited for another request's masking."""
+    w = work or {}
+    row = {"t": int(time.time()), "kind": kind, "mask_ms": round(mask_s * 1000, 1), "reply_ms": round(reply_s * 1000, 1),
+           "total_ms": round(total_s * 1000), "kb": size // 1024, **w}
     try:
-        _append(TIMING, {"t": int(time.time()), "kind": kind, "mask_ms": round(mask_s * 1000, 1),
-                         "reply_ms": round(reply_s * 1000, 1), "total_ms": round(total_s * 1000)}, TIMING_LIMIT)
+        _append(TIMING, row, TIMING_LIMIT)
     except OSError:
         pass
     if mask_s + reply_s > 5:
         _log(f"slow: Shushkit added {mask_s + reply_s:.1f} s to a {kind} request "
-             f"(masking {mask_s:.1f} s, reply {reply_s:.1f} s)")
+             f"(masking {mask_s:.1f} s of which {w.get('wait_ms', 0) / 1000:.1f} s waiting for another request; "
+             f"reply {reply_s:.1f} s; {size // 1024} KB, {w.get('texts', 0)} texts: {w.get('new', 0)} new, "
+             f"{w.get('full', 0)} checked in full, {w.get('incr', 0)} for new values only)")
 
 
 SENT_LIMIT = 8 << 20        # past this, the older half of sent.jsonl is dropped
@@ -1075,7 +1130,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with Handler.gate:
                 Handler.busy -= 1
             if self.mask_s is not None:
-                _timing(self.kind, self.mask_s, getattr(self, "reply_s", 0.0), time.time() - self.t0)
+                _timing(self.kind, self.mask_s, getattr(self, "reply_s", 0.0), time.time() - self.t0,
+                        getattr(self, "size", 0), getattr(self, "work", None))
 
     def _one(self):
         if len(self.raw_requestline) > 65536:
@@ -1191,6 +1247,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except OSError as e:
                 sys.stderr.write(f"[shushkit] record: {type(e).__name__}\n")
             self.mask_s = time.time() - m0
+            self.size = len(raw)
+            self.work = {"wait_ms": round(getattr(_work, "wait", 0) * 1000), "texts": getattr(_work, "texts", 0),
+                         "new": getattr(_work, "new", 0), "full": getattr(_work, "full", 0),
+                         "incr": getattr(_work, "incr", 0)}
         self.used = masker if body is not None else None
         with Handler.gate:
             Handler.requests += body is not None
@@ -1480,8 +1540,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 40
-VERSION = "0.22.0"                                       # the plugin's version: the same in plugin.json
+GENERATION = 41
+VERSION = "0.22.1"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):

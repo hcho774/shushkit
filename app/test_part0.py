@@ -138,7 +138,10 @@ GW.Masker = Real
 time.sleep(0.2)
 rows = [json.loads(x) for x in open(os.path.join(home, ".shushkit", "timing.jsonl"))]
 check("timing recorded for a request", rows and rows[-1]["kind"] == "claude" and "mask_ms" in rows[-1], rows[-1:])
-check("…counts only (no text)", all(set(r) == {"t", "kind", "mask_ms", "reply_ms", "total_ms"} for r in rows), rows[-1:])
+check("…counts only (no text)", all(set(r) <= {"t", "kind", "mask_ms", "reply_ms", "total_ms", "kb", "wait_ms", "texts",
+                                             "new", "full", "incr"} and
+                                   all(isinstance(v, (int, float)) for k, v in r.items() if k != "kind") for r in rows), rows[-1:])
+check("…with size, lock wait and how many texts were new", {"kb", "wait_ms", "texts", "new"} <= set(rows[-1]), rows[-1])
 GW._timing("claude", 5.2, 0.1, 9.0)
 check("over 5 s added: a line in gateway.log", "slow: Shushkit added 5.3 s to a claude request" in log(), log()[-300:])
 
@@ -231,6 +234,32 @@ open(os.path.join(cli, "shushkit-gateway.py"), "w").write("\n".join(x for x in s
 check("a release from before versions were kept isn't saved", GW.archive_release() is None)
 pj = json.load(open(os.path.join(HERE, "..", "plugin", "shushkit", ".claude-plugin", "plugin.json")))
 check("VERSION matches plugin.json", pj["version"] == GW.VERSION, (pj["version"], GW.VERSION))
+
+# 8) a reply never waits for another request's masking
+m = GW.Handler.current_masker()
+held = threading.Event()
+
+
+def busy():
+    with m.lock:
+        held.set()
+        time.sleep(2)
+
+
+threading.Thread(target=busy).start()
+held.wait(5)
+t = time.time()
+m.remember_model("text", "the model said: all done")
+took = time.time() - t
+check("noting what the model wrote doesn't wait for a request being masked", took < 0.2, took)
+t = time.time()
+r = m.restore_args("Edit", {"file_path": "/nonexistent/x.py", "old_string": "a", "new_string": "⟦PERSON-PII-00000000⟧"})
+check("putting a file's values back in an edit doesn't wait either", time.time() - t < 0.2 and r["old_string"] == "a")
+time.sleep(2.5)
+check("…and what the model wrote is written once the masker is free",
+      m._from_model("text", "the model said: all done") == "\0model")
+m.remember_model("text", "queued while busy")                       # also flushed by the next request
+check("…or by the next request at the latest", ask()[0] == 200 and m._from_model("text", "queued while busy") == "\0model")
 
 srv.shutdown()
 up.shutdown()
