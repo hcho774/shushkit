@@ -1281,7 +1281,7 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 36
+GENERATION = 37
 
 
 def _keep(st):
@@ -3127,15 +3127,213 @@ def _wrap_entry(e, proxy, npx, label="mcp"):
     return out
 
 
+def _jsonc_scan(text):
+    """Comments and trailing commas: (text with comments blanked, trailing commas removed, comment spans).
+    Positions are kept, so a span in the stripped text is the same span in the original."""
+    out, comments, i, n = list(text), [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+        elif text.startswith("//", i) or text.startswith("/*", i):
+            end = text.find("\n", i) if text[i + 1] == "/" else text.find("*/", i) + 2
+            end = n if end < (1 if text[i + 1] == "/" else 2) else end
+            comments.append((i, end))
+            for k in range(i, end):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = end
+        else:
+            i += 1
+    s = "".join(out)
+    s = MS.re.sub(r",(\s*[}\]])", lambda m: " " + m.group(1), s)
+    return s, comments
+
+
 def _read_json(path):
+    """(dict, raw text) of a config; None if missing; False if it can't be read even as JSON with comments."""
     try:
         with open(path, encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else None
+            raw = f.read()
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
-        return False                                  # comments, or broken: we don't rewrite it
+    except OSError:
+        return False
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        try:
+            d = json.loads(_jsonc_scan(raw)[0])
+        except ValueError:
+            return False
+    return (d, raw) if isinstance(d, dict) else None
+
+
+def _entry_spans(raw, key):
+    """Where each server entry's value is in the original text: {name: (start, end)}."""
+    s, _ = _jsonc_scan(raw)
+    dec = json.JSONDecoder()
+    m = MS.re.search(r'"' + MS.re.escape(key) + r'"\s*:\s*\{', s)
+    if not m:
+        return {}
+    i, spans = m.end(), {}
+    while True:
+        k = MS.re.compile(r'\s*(?:,\s*)?"((?:[^"\\]|\\.)*)"\s*:\s*').match(s, i)
+        if not k:
+            return spans
+        _, end = dec.raw_decode(s, k.end())
+        spans[json.loads('"' + k.group(1) + '"')] = (k.end(), end)
+        i = end
+
+
+def _write_config(path, raw, key, changes):
+    """Put the changed server entries into the original text, keeping every comment; None if a comment sits
+    inside an entry that changes (it can't be kept), or if the result doesn't read back as intended."""
+    spans = _entry_spans(raw, key)
+    _, comments = _jsonc_scan(raw)
+    edits = []
+    want = {}
+    for name, new in changes.items():
+        if name not in spans:
+            return None
+        a, b = spans[name]
+        if isinstance(new, tuple):                       # ("raw", source text, value): put the original back
+            edits.append((a, b, new[1]))
+            want[name] = new[2]
+            continue
+        if any(a <= c0 < b for c0, _ in comments):
+            return None
+        ind = raw[raw.rfind("\n", 0, a) + 1:a]
+        ind = ind[:len(ind) - len(ind.lstrip())]
+        edits.append((a, b, json.dumps(new, indent=2, ensure_ascii=False).replace("\n", "\n" + ind)))
+        want[name] = new
+    out = raw
+    for a, b, text in sorted(edits, reverse=True):
+        out = out[:a] + text + out[b:]
+    try:
+        back = json.loads(_jsonc_scan(out)[0])
+    except ValueError:
+        return None
+    if any(back.get(key, {}).get(n) != v for n, v in want.items()):
+        return None
+    tmp = path + ".shushkit-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(out)
+    os.replace(tmp, path)
+    return True
+
+
+# ── secrets in MCP configs, kept in the macOS keychain instead (protect --keychain) ──
+KC_REF = "shushkit-keychain:"
+_KC_SECRET_KEY = MS.re.compile(r"(?i)token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|auth|credential|cookie|session")
+_KC_FLAG = MS.re.compile(r"(?i)^--?(?:token|api[_-]?key|password|passwd|secret|auth(?:orization)?|access[_-]?key|pat)$")
+
+
+def _kc(*a):
+    cmd = ["security", *a] + ([os.environ["SHUSHKIT_KEYCHAIN"]] if os.environ.get("SHUSHKIT_KEYCHAIN") else [])
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _kc_put(service, value):
+    r = _kc("add-generic-password", "-U", "-a", "shushkit", "-s", service, "-w", value)
+    return r is not None and r.returncode == 0
+
+
+def _kc_get(service):
+    r = _kc("find-generic-password", "-s", service, "-w")
+    return r.stdout.rstrip("\n") if r is not None and r.returncode == 0 else None
+
+
+def _kc_del(service):
+    _kc("delete-generic-password", "-s", service)
+
+
+def _secretish(v):
+    return isinstance(v, str) and len(v) >= 8 and any(r.search(v) for r in MS._SECRETS)
+
+
+def _to_keychain(e, prefix):
+    """The entry with its secrets replaced by keychain references, and the services it stored."""
+    e = json.loads(json.dumps(e))
+    stored = []
+
+    def put(name, value):
+        svc = f"shushkit-mcp:{prefix}:{name}"
+        if not _kc_put(svc, value):
+            raise OSError("the keychain refused " + name)
+        stored.append(svc)
+        return KC_REF + svc
+    env = e.get("env") if isinstance(e.get("env"), dict) else {}
+    for k, v in env.items():
+        if isinstance(v, str) and not v.startswith(KC_REF) and (_KC_SECRET_KEY.search(k) or _secretish(v)):
+            env[k] = put("env." + k, v)
+    hdr = e.get("headers") if isinstance(e.get("headers"), dict) else {}
+    for k, v in hdr.items():
+        if isinstance(v, str) and not v.startswith(KC_REF) and (_KC_SECRET_KEY.search(k) or _secretish(v)):
+            hdr[k] = put("header." + k, v)
+    args = e.get("args") if isinstance(e.get("args"), list) else []
+    for i, a in enumerate(args):
+        if not isinstance(a, str) or a.startswith(KC_REF):
+            continue
+        if (i and isinstance(args[i - 1], str) and _KC_FLAG.match(args[i - 1])) or _secretish(a):
+            args[i] = put(f"arg{i}", a)
+        elif MS.re.match(r"(?i)^--?[\w-]+=", a) and _KC_FLAG.match(a.split("=", 1)[0]):
+            args[i] = a.split("=", 1)[0] + "=" + put(f"arg{i}", a.split("=", 1)[1])
+    return e, stored
+
+
+def _refs_in(v):
+    if isinstance(v, str):
+        return [v[v.index(KC_REF):]] if KC_REF in v else []
+    if isinstance(v, list):
+        return [r for x in v for r in _refs_in(x)]
+    if isinstance(v, dict):
+        return [r for x in v.values() for r in _refs_in(x)]
+    return []
+
+
+def _kc_pairs(orig, new):
+    """(service, reference, original value) for every value _to_keychain replaced."""
+    out = []
+
+    def walk(a, b):
+        if isinstance(b, str) and KC_REF in b and isinstance(a, str):
+            ref = b[b.index(KC_REF):]
+            val = a[len(b) - len(ref):] if a.startswith(b[:b.index(KC_REF)]) else a
+            out.append((ref[len(KC_REF):], ref, val))
+        elif isinstance(b, list) and isinstance(a, list):
+            for x, y in zip(a, b):
+                walk(x, y)
+        elif isinstance(b, dict) and isinstance(a, dict):
+            for k in b:
+                walk(a.get(k), b[k])
+    walk(orig, new)
+    return out
+
+
+def _from_keychain(e):
+    """References put back to the values; the keychain items are removed."""
+    def back(v):
+        if isinstance(v, str) and KC_REF in v:
+            i = v.index(KC_REF)
+            svc = v[i + len(KC_REF):]
+            got = _kc_get(svc)
+            if got is None:
+                raise OSError(f"{svc} is not in the keychain")
+            _kc_del(svc)
+            return v[:i] + got
+        if isinstance(v, list):
+            return [back(x) for x in v]
+        if isinstance(v, dict):
+            return {k: back(x) for k, x in v.items()}
+        return v
+    return back(e)
 
 
 def _write_json(path, d):
@@ -3146,7 +3344,7 @@ def _write_json(path, d):
     os.replace(tmp, path)
 
 
-def mcp(action=None):
+def mcp(action=None, keychain=False):
     """List, protect or unprotect the MCP servers of other AI apps on this computer."""
     try:
         with open(WRAPPED, encoding="utf-8") as f:
@@ -3164,13 +3362,15 @@ def mcp(action=None):
             for b in e.get("blocks", []):
                 u["tokens"].update(MS.TOKEN_RE.findall(b.get("text", "")))
     for app, path, key in _mcp_apps():
-        d = _read_json(path)
-        if d is None:
+        got = _read_json(path)
+        if got is None:
             continue
-        if d is False:
-            print(f"{app}: its config has comments or isn't plain JSON; not touched ({path})")
+        if got is False:
+            print(f"{app}: its config can't be read as JSON (with or without comments); not touched ({path})")
             continue
+        d, raw = got
         servers = d.get(key) if isinstance(d.get(key), dict) else {}
+        changes = {}
         if not servers:
             continue
         dirty = False
@@ -3178,15 +3378,48 @@ def mcp(action=None):
             found += 1
             sk = f"{path}::{name}"
             if action == "protect" and not _is_wrapped(e) and proxy:
+                orig = e
+                if keychain:
+                    try:
+                        e, stored = _to_keychain(e, f"{app}:{name}")
+                    except OSError as x:
+                        print(f"  {app} · {name}: {x}; left as it was")
+                        continue
                 w = _wrap_entry(e, proxy, npx, f"{app} · {name}")
                 if w is None:
                     print(f"  {app} · {name}: can't wrap this one (no command or url, or npx missing)")
                     continue
                 if not dirty and not os.path.exists(path + ".shushkit-bak"):
                     shutil.copy2(path, path + ".shushkit-bak")
-                saved[sk], servers[name], dirty = e, w, True
+                    os.chmod(path + ".shushkit-bak", 0o600)     # it holds the secrets as they were
+                saved[sk] = e if keychain else orig
+                span = _entry_spans(raw, key).get(name)
+                if span:
+                    src = raw[span[0]:span[1]]
+                    if keychain:
+                        for svc, ref, val in _kc_pairs(orig, e):
+                            src = src.replace(json.dumps(val, ensure_ascii=False)[1:-1], ref)
+                    saved[sk + "::source"] = src
+                servers[name], changes[name], dirty = w, w, True
             elif action == "unprotect" and _is_wrapped(e) and sk in saved:
-                servers[name], dirty = saved.pop(sk), True
+                try:
+                    refs = _refs_in(saved[sk])
+                    vals = {r: _kc_get(r[len(KC_REF):]) for r in refs}
+                    if any(v is None for v in vals.values()):
+                        raise OSError("a secret is missing from the keychain")
+                    servers[name] = _from_keychain(saved[sk])
+                except OSError as x:
+                    print(f"  {app} · {name}: {x}; left protected")
+                    continue
+                saved.pop(sk)
+                src = saved.pop(sk + "::source", None)
+                if src is not None:
+                    for r, v in vals.items():
+                        src = src.replace(r, json.dumps(v, ensure_ascii=False)[1:-1])
+                    changes[name] = ("raw", src, servers[name])
+                else:
+                    changes[name] = servers[name]
+                dirty = True
             state = "protected" if _is_wrapped(servers[name]) else "NOT protected"
             u = use.get(f"{app} · {name}")
             if u and _is_wrapped(servers[name]):
@@ -3196,7 +3429,19 @@ def mcp(action=None):
                 state += " · not used since"
             print(f"  {app} · {name}: {state}")
         if dirty:
-            _write_json(path, d)
+            ok = _write_config(path, raw, key, changes)         # edits in place: comments and layout kept
+            if not ok:
+                print(f"{app}: refused to change {path}: a comment inside a server entry couldn't be kept; "
+                      "not touched")
+                for name in changes:                     # undo what this file would have done
+                    sk = f"{path}::{name}"
+                    if action == "protect" and sk in saved:
+                        saved.pop(sk + "::source", None)
+                        try:
+                            _from_keychain(saved.pop(sk))
+                        except OSError:
+                            pass
+                continue
             changed += 1
     if action in ("protect", "unprotect"):
         os.makedirs(HOME, mode=0o700, exist_ok=True)
@@ -3538,9 +3783,13 @@ def main():
         if rest and rest[0] not in ("on", "off"):
             sys.exit("usage: shushkit codex [on | off]")
         codex(rest[0] if rest else None)
+    elif cmd == "mcp" and "--keychain" in rest:
+        if sys.platform != "darwin":
+            sys.exit("--keychain uses the macOS keychain")
+        mcp("protect", keychain=True)
     elif cmd == "mcp":
         if rest and rest[0] not in ("protect", "unprotect"):
-            sys.exit("usage: shushkit mcp [protect | unprotect]")
+            sys.exit("usage: shushkit mcp [protect [--keychain] | unprotect]")
         mcp(rest[0] if rest else None)
     elif cmd == "level":
         level(rest[0] if rest else None)

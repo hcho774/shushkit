@@ -1,7 +1,7 @@
 ---
 description: Other AI apps' MCP connections (Claude Desktop, Cursor, Windsurf, VS Code) — list them, or mask them all
 allowed-tools: Bash(shushkit mcp:*)
-argument-hint: "[protect | unprotect]"
+argument-hint: "[protect [--keychain] | unprotect]"
 ---
 !`shushkit mcp $ARGUMENTS 2>&1`
 

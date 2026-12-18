@@ -171,6 +171,40 @@ def _pump(src, dst):
         dst.flush()
 
 
+# ── secrets kept in the macOS keychain (shushkit mcp protect --keychain): references resolved at start ──
+REF = "shushkit-keychain:"
+
+
+def _keychain_get(service):
+    cmd = ["security", "find-generic-password", "-s", service, "-w"]
+    if os.environ.get("SHUSHKIT_KEYCHAIN"):
+        cmd.append(os.environ["SHUSHKIT_KEYCHAIN"])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def _resolve(v):
+    if not isinstance(v, str) or REF not in v:
+        return v
+    i = v.index(REF)
+    got = _keychain_get(v[i + len(REF):])
+    if got is None:
+        sys.stderr.write(f"shushkit-mcp: {v[i:]} is not in the keychain\n")
+        return v
+    return v[:i] + got
+
+
+def resolve_env(env):
+    return {k: _resolve(v) for k, v in env.items()}
+
+
+def resolve_args(args):
+    return [_resolve(a) for a in args]
+
+
 def main():
     args = sys.argv[1:]
     down = args[args.index("--") + 1:] if "--" in args else args
@@ -186,7 +220,8 @@ def main():
     reversible = cfg.get("reversible", True)
     mask_res, keep_res = MS.setup(cfg, level)
 
-    proc = subprocess.Popen(down, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr)
+    proc = subprocess.Popen(resolve_args(down), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+                            env=resolve_env(dict(os.environ)))
 
     def _pump_close(src, dst):                   # relay then signal EOF so the child can exit
         _pump(src, dst)

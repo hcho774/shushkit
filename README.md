@@ -201,6 +201,21 @@ default, since it changes what is sent). It reads only what was sent, which is a
 values that went out in the clear and are known now, never values nobody has recognised yet; seeing more would
 mean keeping unmasked text, which Shushkit doesn't do. It uses no model and no network.
 
+## MCP config files and the secrets in them
+
+`shushkit mcp` reads config files with comments and trailing commas (VS Code's) and edits only the server
+entries it wraps, so every comment and the rest of the layout stay as they were; if a comment sits inside an
+entry it has to rewrite, it refuses and leaves the file alone. `shushkit mcp unprotect` puts each entry back
+exactly as it was.
+
+`shushkit mcp protect --keychain` also moves the secrets in those entries (env values and headers named like a
+token, key, password or auth; values after `--token`, `--api-key`, `--password` and similar; anything shaped like
+a known key) into the macOS login keychain, and leaves a `shushkit-keychain:` reference in the config; the proxy
+fetches them when the server starts. `unprotect` puts them back and removes the keychain items. Before the first
+change to each file a copy is kept as `<file>.shushkit-bak` (readable only by you): it still holds the secrets
+as they were, so delete it once you're happy. Not covered: secrets in a URL, in other files the server reads,
+or under names and shapes it doesn't recognise; apps that copy the config elsewhere keep their copy.
+
 ## Use
 
 ```bash
