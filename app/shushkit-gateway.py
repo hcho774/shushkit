@@ -114,6 +114,13 @@ MS = _load_engine()
 
 
 CONFIG = os.path.join(HOME, "config.json")
+# Settings known to have nothing to do with how a text is masked: changing one keeps every remembered text.
+# Any other setting, including one added later and not listed here, counts as changing the masking.
+MASK_FREE = ("front", "summary_days", "gateway_upstream", "codex_upstream", "gateway_port", "private", "record")
+
+
+def _masking_cfg(cfg):
+    return {k: v for k, v in cfg.items() if k not in MASK_FREE}
 
 
 def _global_config(strict=False):
@@ -332,13 +339,21 @@ class Masker:
         self.lock = _TurnLock()
         self.book = threading.Lock()                     # what was sent, per conversation (record, _count)
         self.save_lock = threading.Lock()                # one map write at a time
+        self.map_wrote = None                            # the last map written and its time, to merge next
         self.pending, self.pend_lock, self.flushing = [], threading.Lock(), False   # the model's words, queued
         self.masked_values = self.images = self.caught = 0
         self.convs = {}
         self.sessions = {}                               # Claude Code session -> what its last request held
-        fp = (MS.MASKING_FP + json.dumps(cfg, sort_keys=True) + repr(self.identity) +
-              repr([r.pattern for r in self.mask_res]))       # a new terms list is a new masking
+        # what is remembered is keyed by the settings that change how texts are masked, never by the others
+        # (turning the front on must not mask every open conversation again)
+        tail = repr(self.identity) + repr([r.pattern for r in self.mask_res])    # a new terms list is a new masking
+        fp = MS.MASKING_FP + json.dumps(_masking_cfg(cfg), sort_keys=True) + tail
         self.salt = hmac.new(MS._key(), fp.encode(), hashlib.sha256).digest()
+        # until 0.26.0 every setting was in that key: with the same engine and the same masking settings, a text
+        # remembered under it is exactly what this one sends, and is taken over as it is (see _text)
+        old_fp = MS.MASKING_FP + json.dumps(cfg, sort_keys=True) + tail
+        old_salt = hmac.new(MS._key(), old_fp.encode(), hashlib.sha256).digest()
+        self.same_salts = [old_salt] if old_salt != self.salt else []
         self.reversible = cfg.get("reversible", True)
         self.saved = len(self.mapping)
         path = path or os.path.join(HOME, "gateway.db")
@@ -354,6 +369,8 @@ class Masker:
         # values learned so far are recognised anywhere, but only those this engine version found itself:
         # a word an older version masked by mistake must not stay masked for ever
         self.db.execute("create table if not exists known (tok text, fp blob, primary key (tok, fp))")
+        for same in self.same_salts:                     # the same engine and masking: what it learned stays
+            self.db.execute("insert or ignore into known select tok, ? from known where fp = ?", (self.salt, same))
         self.db.execute("delete from known where fp != ?", (self.salt,))
         # the last check's progress, kept over restarts: the rank of every known value (by token, never the
         # value), and for each remembered text how far down that list it has been checked
@@ -363,14 +380,17 @@ class Masker:
         # again against every known value, instead of being masked from scratch on the next request
         # Only an engine update carries texts over: with other settings (level, terms, username) they are masked
         # again, as those settings ask.
-        rest = fp[len(MS.MASKING_FP):]
+        # Until 0.26.0 "settings" held every setting; such rows with the same settings are just as good.
+        rest, old_rest = fp[len(MS.MASKING_FP):], old_fp[len(MS.MASKING_FP):]
         self.settings = hashlib.sha256(rest.encode()).digest()
+        old_settings = hashlib.sha256(old_rest.encode()).digest()
         self.db.execute("create table if not exists salts (salt blob primary key, t integer, settings blob)")
         if not self.db.execute("select 1 from salts limit 1").fetchone():
-            self._legacy_salts(cfg, rest)
+            self._legacy_salts(old_rest, old_settings)
         self.db.execute("insert or ignore into salts values (?, ?, ?)", (self.salt, int(time.time()), self.settings))
         self.old_salts = [r[0] for r in self.db.execute(
-            "select salt from salts where salt != ? and settings = ? order by t desc limit 3", (self.salt, self.settings))]
+            "select salt from salts where salt != ? and settings in (?, ?) order by t desc limit 4",
+            (self.salt, self.settings, old_settings)) if r[0] not in self.same_salts][:3]
         self.db.execute("delete from checked where t < ?", (int(time.time()) - 60 * 86400,))
         self.seq = {tok: i for i, tok in self.db.execute("select i, tok from seq")}
         self.rev = MS.current({self.mapping[t]: t for (t,) in self.db.execute("select tok from known") if t in self.mapping})
@@ -379,7 +399,7 @@ class Masker:
         self._user_setup()
         self.fresh = {}                                  # memo key -> how many values were known when checked
 
-    def _legacy_salts(self, cfg, rest):
+    def _legacy_salts(self, rest, settings):
         """Before 0.22.2 what was remembered was keyed by the whole release, gateway file included. Work out those
         keys from the releases kept in ~/.shushkit/versions, so the first update to 0.22.2 carries texts over
         instead of masking every open conversation again."""
@@ -400,7 +420,7 @@ class Masker:
                 continue
             old = hmac.new(MS._key(), (h.hexdigest() + rest).encode(), hashlib.sha256).digest()
             if old != self.salt:
-                self.db.execute("insert or ignore into salts values (?, ?, ?)", (old, saved, self.settings))
+                self.db.execute("insert or ignore into salts values (?, ?, ?)", (old, saved, settings))
 
     @contextlib.contextmanager
     def _held(self):
@@ -515,6 +535,18 @@ class Masker:
         got = self._get(k)
         top = self._sync_seq()
         _work.texts = getattr(_work, "texts", 0) + 1
+        if got is None and self.same_salts:
+            for salt in self.same_salts:                 # masked the same way: taken over as it is, with how far
+                ok = hmac.new(salt, ("t\0" + t).encode("utf-8", "surrogatepass"), hashlib.sha256).digest()
+                row = self.db.execute("select v from memo where k=?", (ok,)).fetchone()
+                if row:                                  # the last check had got (the ranks are the same)
+                    got = row[0]
+                    self._put(k, got)
+                    done = self.db.execute("select n from checked where k=?", (ok,)).fetchone()
+                    if done:
+                        self.db.execute("insert or replace into checked values (?,?,?)", (k, done[0], int(time.time())))
+                    _work.same = getattr(_work, "same", 0) + 1
+                    break
         if got is None and self.old_salts:
             for salt in self.old_salts:
                 row = self.db.execute("select v from memo where k=?", (hmac.new(
@@ -610,16 +642,22 @@ class Masker:
     def refresh_map(self):
         """Values the hooks and the MCP proxy masked since we last looked. The file is read without the lock, and
         only entries not known yet are looked at (the same result as loading it whole, a fraction of the work)."""
+        got = self._read_map()
+        if got is not None:
+            self._merge_map(*got)
+
+    def _read_map(self):
+        """The map file and its time, if it changed since we last looked (None if not). No lock taken."""
         now = _mtime(self.map_path)
         if now == self.map_seen:
-            return
+            return None
         try:
             with open(self.map_path, encoding="utf-8") as f:
                 raw = json.load(f)
             raw = raw if isinstance(raw, dict) else {}
         except (OSError, ValueError):
             raw = {}
-        self._merge_map(raw, now)
+        return raw, now
 
     def _merge_map(self, raw, now):
         """Add what the map file holds: the same as merging all of it, but only entries that would change
@@ -639,18 +677,17 @@ class Masker:
         (no token may exist without its map entry). The map is written outside self.lock: other requests keep
         masking meanwhile. A copy taken later holds everything an earlier one did (the map only grows), so a
         write is skipped when a later copy is already on disk."""
-        self._let_go()
-        with self._held():
-            self.db.commit()
-            if not self.reversible or len(self.mapping) == self.saved:
-                return
-            snap = dict(self.mapping)
+        self._settle()
+        snap, _work.snap = getattr(_work, "snap", None), None
+        if snap is None:
+            return
         with self.save_lock:
             if len(snap) > self.saved:
                 wrote = self._write_map(snap)
                 self.saved = len(snap)
-                if wrote:                                # what other maskers had written is known now too, and
-                    self._merge_map(*wrote)              # this write needn't be read back by the next request
+                if wrote:                                # what other maskers had written: the next request merges
+                    with self.pend_lock:                 # it in its own turn (no second wait for this one), and
+                        self.map_wrote = wrote           # this write needn't be read back from the file
 
     def _write_map(self, snap):
         """MS._save_map (merge into the file on disk under its lock, atomic replace, owner-only), returning what
@@ -945,18 +982,55 @@ class Masker:
         return c
 
     def _begin(self):
-        """Start of a request: its counters, what the model wrote meanwhile, values other maskers learned."""
+        """Start of a request: its counters, what the model wrote meanwhile, values other maskers learned.
+        A request queues for the masker once: the map file is read before, and what it holds is merged after
+        the request's turn has come, together with its texts (each extra wait in the queue is a whole turn of
+        every request ahead of it)."""
         _work.wait = _work.new = _work.full = _work.incr = _work.texts = _work.carried = _work.caught = 0
-        with self._held():
+        _work.same = 0
+        _work.settled, _work.snap = False, None
+        if not self.WHOLE:                               # texts take turns one at a time (tests): as before
+            with self._held():
+                self._flush_model()
+            self.refresh_map()
+            if self.cfg.get("recheck_mask") and _mtime(RECHECK) != self.recheck_seen:
+                self._new_promoted()
+            return
+        with self.pend_lock:                             # the file read (or what we last wrote): outside the masker
+            wrote, self.map_wrote = self.map_wrote, None
+        got = wrote if wrote is not None and wrote[1] == _mtime(self.map_path) else self._read_map()
+        t = time.time()
+        self.lock.acquire()                              # the texts of one request, one request at a time
+        _work.wait += time.time() - t
+        _work.holding = True
+        try:
             self._flush_model()
-        self.refresh_map()
-        if self.cfg.get("recheck_mask") and _mtime(RECHECK) != self.recheck_seen:
-            self._new_promoted()
-        if self.WHOLE:                                   # the texts of one request, one request at a time
+            if got is not None:
+                self._merge_map(*got)
+            if self.cfg.get("recheck_mask") and _mtime(RECHECK) != self.recheck_seen:
+                self._new_promoted()
+        except BaseException:                            # the request fails before its try: free the masker
+            _work.holding, _work.settled = False, True
+            self.lock.release()
+            raise
+
+    def _settle(self):
+        """End of a request's masking, once: what it learned to the database and a copy of the map to write (if
+        it grew), still in the request's turn; then the masker is free. The map is written after, outside it."""
+        if getattr(_work, "settled", False):
+            return
+        _work.settled = True
+        held = getattr(_work, "holding", False)
+        if not held:
             t = time.time()
             self.lock.acquire()
-            _work.wait += time.time() - t
-            _work.holding = True
+            _work.wait = getattr(_work, "wait", 0) + time.time() - t
+        try:
+            self.db.commit()
+            _work.snap = dict(self.mapping) if self.reversible and len(self.mapping) != self.saved else None
+        finally:
+            _work.holding = False
+            self.lock.release()
 
     def _new_promoted(self):
         """The daily recheck found more values that look like a person: masked from this request on, in old
@@ -967,11 +1041,6 @@ class Masker:
             self.promoted = _promoted_matcher(self.mapping)
             self.fresh.clear()
             self.db.execute("delete from checked")
-
-    def _let_go(self):
-        if getattr(_work, "holding", False):
-            _work.holding = False
-            self.lock.release()
 
     def responses(self, body, session=None):
         """Mask an OpenAI Responses API body (Codex)."""
@@ -986,7 +1055,7 @@ class Masker:
                     if isinstance(inp, list) else self._any(inp)
             if isinstance(body.get("tools"), list):
                 out["tools"] = self._schema(body["tools"])
-            self._let_go()
+            self._settle()                               # the masker is free from here
             with self.book:
                 try:
                     self.record({"model": body.get("model"), "messages": [
@@ -1022,7 +1091,7 @@ class Masker:
                                     else self._any(v) for k, v in m.items()} for m in body["messages"]]
             if isinstance(body.get("tools"), list):
                 out["tools"] = self._schema(body["tools"])
-            self._let_go()
+            self._settle()                               # the masker is free from here
             with self.book:
                 try:
                     self.record(out, session, "claude-code")
@@ -1119,7 +1188,7 @@ def _timing(kind, mask_s, reply_s, total_s, size=0, work=None):
              f"(masking {mask_s:.1f} s of which {w.get('wait_ms', 0) / 1000:.1f} s waiting for another request; "
              f"reply {reply_s:.1f} s; {size // 1024} KB, {w.get('texts', 0)} texts: {w.get('new', 0)} new, "
              f"{w.get('full', 0)} checked in full, {w.get('incr', 0)} for new values only, {w.get('carried', 0)} carried over "
-             f"from an earlier engine)")
+             f"from an earlier engine, {w.get('same', 0)} taken over unchanged)")
 
 
 SENT_LIMIT = 8 << 20        # past this, the older half of sent.jsonl is dropped
@@ -1417,8 +1486,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with cls.building:                               # not cls.gate: every connection takes that one
             if cls.masker is None or now != cls.config_seen:
                 cfg = _global_config(strict=True)
-                if cls.masker is None or cfg != cls.masker.cfg:
+                if cls.masker is None or _masking_cfg(cfg) != _masking_cfg(cls.masker.cfg):
                     cls.masker = Masker(cfg)
+                else:
+                    cls.masker.cfg = cfg                 # nothing about masking changed: keep it as it is
                 cls.config_seen = now
             return cls.masker
 
@@ -1503,7 +1574,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.size = len(raw)
             self.work = {"wait_ms": round(getattr(_work, "wait", 0) * 1000), "texts": getattr(_work, "texts", 0),
                          "new": getattr(_work, "new", 0), "full": getattr(_work, "full", 0),
-                         "incr": getattr(_work, "incr", 0), "carried": getattr(_work, "carried", 0)}
+                         "incr": getattr(_work, "incr", 0), "carried": getattr(_work, "carried", 0),
+                         "same": getattr(_work, "same", 0)}
         self.used = masker if body is not None else None
         with Handler.gate:
             Handler.requests += body is not None
@@ -1677,6 +1749,7 @@ def serve(port=None, upstream=None, after=None):
             f.write(str(os.getpid()))
     except OSError:
         pass
+    _exit_reasons()
     if not after:
         threading.Thread(target=warm, daemon=True).start()   # nothing answers yet: take the port first
     threading.Thread(target=_watch_plugin, args=(srv,), daemon=True).start()
@@ -1745,6 +1818,54 @@ def serve(port=None, upstream=None, after=None):
         time.sleep(0.2)
 
 
+_CRASH_LOG = None                                       # gateway.log, open for faulthandler
+_SERVING = False                                        # this process wrote gateway.pid (see _ended)
+
+
+def _exit_reasons():
+    """A gateway that ends always says why in gateway.log. A crash in C code (faulthandler: the stack of every
+    thread); a signal that would end it without a word (SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, ...) is
+    logged first, then does what it did before. SIGTERM already has its own line (a stop or a handover). Only
+    SIGKILL and the system ending it can't be seen from here: the service logs those (_Watch)."""
+    global _CRASH_LOG, _SERVING
+    import faulthandler
+    _SERVING = True
+    try:
+        open(os.path.join(HOME, f"gateway.run.{os.getpid()}"), "w").close()     # removed by _ended
+    except OSError:
+        pass
+    try:
+        _CRASH_LOG = open(os.path.join(HOME, "gateway.log"), "a")
+        faulthandler.enable(file=_CRASH_LOG, all_threads=True)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+    def said(sig, frame):
+        name = signal.Signals(sig).name
+        _log(f"gateway pid {os.getpid()} ending: signal {name}")
+        _ended(f"signal {name}")
+        if sig == signal.SIGINT:
+            raise KeyboardInterrupt                      # as before: serve() returns, the process exits
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    for name in ("SIGHUP", "SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM", "SIGVTALRM", "SIGPROF",
+                 "SIGXCPU", "SIGXFSZ"):
+        sig = getattr(signal, name, None)
+        try:
+            if sig is not None and signal.getsignal(sig) not in (signal.SIG_IGN, None):
+                signal.signal(sig, said)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+
+def _ended(why):
+    """For the service: this gateway saw its own end and said why (see _Watch)."""
+    try:
+        os.remove(os.path.join(HOME, f"gateway.run.{os.getpid()}"))
+    except OSError:
+        pass
+
+
 PLUGIN = os.path.join(HOME, "plugin.json")              # written by the plugin: where Claude Code lists it
 
 
@@ -1808,8 +1929,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 46
-VERSION = "0.26.0"                                       # the plugin's version: the same in plugin.json
+GENERATION = 47
+VERSION = "0.27.0"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
@@ -1876,12 +1997,15 @@ def _kill_hung():
             pass
 
 
-def ensure(now=False):
+def ensure(now=False, renew=None):
     """Make sure a current gateway answers. On a Mac the background service owns it (`now` is the
-    service's own call); elsewhere, or without the service, start or replace it here."""
+    service's own call); elsewhere, or without the service, start or replace it here. `renew`: the pid of a
+    gateway to replace even though it is current (the service, for one running at background priority)."""
     if not now and service_wanted():
         if not service_running():
             service_install()
+        else:
+            service_refresh()
         for _ in range(100):                             # the service starts it within a second or two
             st = status(timeout=0.5)
             if st:
@@ -1889,13 +2013,13 @@ def ensure(now=False):
             time.sleep(0.1)
         return None
     st = status()
-    if st and _keep(st):
+    if st and _keep(st) and not (renew and st.get("pid") == renew):
         return st
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     with open(os.path.join(HOME, "ensure.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)                 # sessions start together: one of them does it
         st = status()
-        if st and _keep(st):
+        if st and _keep(st) and not (renew and st.get("pid") == renew):
             return st
         if not st:
             if _probe(timeout=5) == "busy":
@@ -1945,6 +2069,11 @@ def _start_gateway(st, script):
 # One owner for the gateway: launchd keeps `supervise` running, and only it starts, restarts and updates
 # the gateway. Sessions, hooks and other copies of the plugin just wait for it.
 SERVICE_LABEL = os.environ.get("SHUSHKIT_SERVICE_LABEL") or "dev.shushkit.gateway"
+# The gateway is in the path of every request to the model and someone is waiting for each one: it runs at the
+# priority of a program started from a terminal. ("Background", before 0.27.0, put it and everything it starts at
+# the lowest priority, which a process can't leave; "Standard" is lower than a terminal's.) What isn't serving a
+# request (the summary, the daily recheck) is started at background priority on purpose (_background).
+PROCESS_TYPE = "Interactive"
 
 
 def service_wanted():
@@ -1993,7 +2122,7 @@ def service_install():
             env[k] = os.environ[k]
     log = os.path.join(HOME, "gateway.log")
     data = plistlib.dumps({"Label": SERVICE_LABEL, "ProgramArguments": [py, gw, "supervise"],
-                           "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 1, "ProcessType": "Background",
+                           "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 1, "ProcessType": PROCESS_TYPE,
                            "WorkingDirectory": os.path.expanduser("~"), "EnvironmentVariables": env,
                            "StandardOutPath": log, "StandardErrorPath": log})
     path = _plist()
@@ -2019,6 +2148,54 @@ def service_install():
         f.write(data)
     os.replace(path + ".tmp", path)
     return _launchctl("bootstrap", f"gui/{os.getuid()}", path) == 0 or service_running()
+
+
+def service_refresh():
+    """A service installed before 0.27.0 runs as a launchd "Background" process: the lowest priority, which its
+    gateway inherits and can't leave (on a loaded Mac or on battery that added seconds to requests). Change only
+    that in its file and reload it. The gateway keeps running meanwhile, and the service then replaces it with one
+    at normal priority (see supervise)."""
+    import plistlib
+    path = _plist()
+    try:
+        with open(path, "rb") as f:
+            d = plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    if not isinstance(d, dict) or d.get("ProcessType") == PROCESS_TYPE:
+        return True
+    with open(os.path.join(HOME, "service.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)                 # sessions start together: one of them does it
+        try:
+            with open(path, "rb") as f:
+                d = plistlib.load(f)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            return False
+        if not isinstance(d, dict) or d.get("ProcessType") == PROCESS_TYPE:
+            return True
+        if _launchctl("print", f"gui/{os.getuid()}/{SERVICE_LABEL}") != 0:
+            return False                                 # not loaded, or launchctl didn't answer: not now
+        d["ProcessType"] = PROCESS_TYPE
+        with open(path + ".tmp", "wb") as f:
+            plistlib.dump(d, f)
+        os.replace(path + ".tmp", path)
+        _log("service: moving it out of the background priority band, reloading it (the gateway keeps running)")
+        _launchctl("bootout", f"gui/{os.getuid()}/{SERVICE_LABEL}")
+        for _ in range(20):
+            if _launchctl("bootstrap", f"gui/{os.getuid()}", path) == 0 or service_running():
+                return True
+            time.sleep(0.5)
+        _log("service: could not load it again; the next session will")
+        return False
+
+
+def _band(pid):
+    """The scheduling priority of a process (ps), or None. macOS: 31 normal, 4 the background band."""
+    try:
+        out = subprocess.run(["ps", "-o", "pri=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+        return int(out.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def service_remove():
@@ -2476,11 +2653,19 @@ def supervise():
         _log("service started")
     with open(mark, "w") as f:
         f.write(str(os.getpid()))
+    try:
+        import faulthandler                              # a crash in C code: its stack in gateway.log (stderr)
+        faulthandler.enable(all_threads=True)
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        pass
     archive_release()
     threading.Thread(target=_front_loop, daemon=True).start()
     acted, last, misses = None, None, 0
     next_look, rk = time.time() + 120, None
+    next_band, renewed = time.time() + 2, 0
+    watch = _Watch()
     while True:
+        watch.step()
         if rk is not None and rk[0].poll() is not None:
             if rk[0].returncode:
                 _log(f"recheck: ended with code {rk[0].returncode}")
@@ -2526,8 +2711,77 @@ def supervise():
             except (OSError, subprocess.SubprocessError):
                 pass
             acted, misses = sig, 0
+        elif state == "ok" and time.time() >= next_band and renewed < 3:
+            # a gateway started while the service ran at background priority (an update from before 0.27.0, or
+            # its first minute after one) stays there for its whole life: replace it, the way an update does
+            next_band = time.time() + 60
+            gp = _pidfile()
+            mine_b, its_b = _band(os.getpid()), _band(gp) if gp else None
+            if mine_b is not None and its_b is not None and its_b < 20 <= mine_b and _ours_pid(gp):
+                renewed += 1
+                _log(f"gateway pid {gp} runs at background priority ({its_b}): replacing it with one at normal "
+                     f"priority ({mine_b})")
+                try:
+                    with open(os.path.join(HOME, "gateway.log"), "a") as log:
+                        subprocess.run([sys.executable, me, "ensure", "--now", "--renew", str(gp)],
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=60,
+                                       start_new_session=True)
+                except (OSError, subprocess.SubprocessError):
+                    pass
         last = sig
         time.sleep(0.5)
+
+
+class _Watch:
+    """In the service: a gateway that ended without saying why. Every gateway (from 0.27.0) leaves
+    gateway.run.<pid> while it runs and removes it at every end it sees (a stop, a handover, a signal it can
+    catch, an error). One whose file outlives it was killed outright (SIGKILL, the system's memory limit) or
+    crashed (the crash is then in gateway.log, from faulthandler): gateway.log otherwise has no line about it."""
+
+    def __init__(self):
+        self.looked = 0.0
+
+    def step(self):
+        if time.time() - self.looked < 1:
+            return
+        self.looked = time.time()
+        try:
+            names = [fn for fn in os.listdir(HOME) if fn.startswith("gateway.run.")]
+        except OSError:
+            return
+        for fn in names:
+            pid = fn[len("gateway.run."):]
+            if not pid.isdigit() or _alive(int(pid)):
+                continue
+            path = os.path.join(HOME, fn)
+            try:
+                started = os.path.getmtime(path)
+                os.remove(path)
+            except OSError:
+                continue
+            _log(f"gateway pid {pid} is gone without a reason logged: killed outright (SIGKILL, or the system "
+                 f"ended it, e.g. for memory) or crashed (a crash leaves its stack just above); it ran "
+                 f"{_ago(time.time() - started)}; now: {_vm_note()}")
+
+
+def _ago(s):
+    return f"{int(s)} s" if s < 120 else f"{int(s // 60)} min" if s < 7200 else f"{s / 3600:.1f} h"
+
+
+def _vm_note():
+    """Counts only: memory pressure, swap and battery at the moment, for a gateway that vanished."""
+    out = []
+    try:
+        sw = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, timeout=5).stdout
+        m = MS.re.search(r"used = ([\d.]+)M", sw)
+        if m:
+            out.append(f"swap used {float(m.group(1)) / 1024:.1f} GB")
+        pw = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
+        out.append("on battery" if "Battery Power" in pw else "on AC power" if "AC Power" in pw else "power unknown")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    out.append(f"load {os.getloadavg()[0]:.0f}")
+    return ", ".join(out)
 
 
 def _stop(st):
@@ -3624,10 +3878,10 @@ def summarize():
 
 
 def _summarize_apart(timeout=600):
-    """Write the summary in a separate, low-priority process: a big pass is CPU-bound Python and, inside the
-    gateway, would hold up requests while it runs."""
+    """Write the summary in a separate process at background priority: a big pass is CPU-bound Python and,
+    inside the gateway, would hold up requests while it runs."""
     try:
-        r = subprocess.run(["nice", "-n", "15", sys.executable, os.path.realpath(__file__), "summarize"],
+        r = subprocess.run(_background([sys.executable, os.path.realpath(__file__), "summarize"]),
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            text=True, timeout=timeout)
         if r.returncode:
@@ -4655,13 +4909,22 @@ def statusline():
 def main():
     cmd, rest = (sys.argv[1] if len(sys.argv) > 1 else "status"), sys.argv[2:]
     if cmd == "serve":
-        serve(after=rest[1] if rest[:1] == ["--after"] and len(rest) > 1 else None)
+        try:
+            serve(after=rest[1] if rest[:1] == ["--after"] and len(rest) > 1 else None)
+        except BaseException as e:                       # noqa: BLE001 - said, then as before
+            if not isinstance(e, SystemExit):
+                _log(f"gateway pid {os.getpid()} ending: {type(e).__name__} (see the lines above)")
+            _ended(type(e).__name__)
+            raise
+        if _SERVING:                                     # it served: it ends now, in order
+            _ended("stopped")
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)                                      # no interpreter teardown racing daemon threads
     elif cmd == "ensure":                                # from the SessionStart hook: quiet, only if in use
         if "--now" in rest:                              # the background service
-            ensure(now=True)
+            i = rest.index("--renew") + 1 if "--renew" in rest else 0
+            ensure(now=True, renew=int(rest[i]) if i and i < len(rest) and rest[i].isdigit() else None)
         elif is_on() or is_on([os.path.join(os.environ.get("CLAUDE_PROJECT_DIR") or ".", LOCAL)]) or os.environ.get("ANTHROPIC_BASE_URL") == _url():
             ensure()
     elif cmd == "supervise":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Masking under concurrency (0.26.0): what a request does besides masking its texts (reading and writing the
+"""Masking under concurrency (0.26.0, 0.27.0): what a request does besides masking its texts (reading and writing the
 map file, keeping the record) no longer holds the masker; requests take turns on it in the order they came
 (_TurnLock). That must not change what is sent. Some seeds go further and hand the masker over between
 requests on every text, the hardest case for the shared map, memo and database.
@@ -280,6 +280,45 @@ def model_words():
     shutil.rmtree(home, ignore_errors=True)
 
 
+def queues_once(app=HERE):
+    """0.27.0: a request takes its turn on the masker once. Every other time it queues is a whole turn of each
+    request ahead of it again (0.26.0 queued up to three times: the model's words, its texts, the commit)."""
+    home = tempfile.mkdtemp(prefix="shushkit-cc-q1-")
+    G = load(home, app)
+    per = {}
+
+    class Counting(G._TurnLock):
+        def acquire(self, blocking=True):
+            if self._owner != threading.get_ident():     # a new turn, not a nested one
+                per[threading.get_ident()] = per.get(threading.get_ident(), 0) + 1
+            return super().acquire(blocking)
+    m = G.Masker({}, path=os.path.join(home, "gw.db"))
+    m.lock = Counting()
+    rnd = random.Random(9)
+    block = make(rnd)
+    convs = [Conv(f"q{i}", block, random.Random(90 + i)) for i in range(4)]
+    counts = []
+
+    def one(c):
+        for _ in range(3):
+            c.turn()
+            per.pop(threading.get_ident(), None)
+            m.request(c.body(), c.name)
+            counts.append(per.get(threading.get_ident(), 0))
+    m.remember_model("text", "a word the model wrote")    # something to write first, as after a reply
+    with open(m.map_path, "w", encoding="utf-8") as f:   # and a map file another masker changed
+        json.dump({}, f)
+    m.map_seen = None
+    ths = [threading.Thread(target=one, args=(c,)) for c in convs]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    m.db.close()
+    shutil.rmtree(home, ignore_errors=True)
+    return counts
+
+
 def the_lock():
     home = tempfile.mkdtemp(prefix="shushkit-cc-lk-")
     G = load(home, HERE)
@@ -356,8 +395,10 @@ def the_lock():
 
 t0 = time.time()
 print(f"reference engine: {'this one' if REF == HERE else REF}")
-for i, s in enumerate(SEEDS):
-    run_seed(s, slice_s=None if i == 0 else 0)
+for i, s in enumerate(SEEDS):                            # CC_WHOLE=1: every seed one request at a time
+    run_seed(s, slice_s=None if i == 0 or os.environ.get("CC_WHOLE") else 0)
+q = queues_once()
+check(f"each request queued for the masker once ({len(q)} requests, 4 at a time)", q and set(q) == {1}, q)
 model_words()
 the_lock()
 print(f"test_concurrency: {_p} passed, {_f} failed ({time.time() - t0:.0f} s)")

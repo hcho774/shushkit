@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The gateway keeps answering while the summary of a large log is written: the summary runs in its own
-low-priority process, not inside the gateway. Throwaway HOME and port. Run: python3 test_summary_load.py"""
+process at background priority, not inside the gateway. Throwaway HOME and port. Run: python3 test_summary_load.py"""
 import http.client
 import json
 import os
@@ -60,7 +60,8 @@ try:
             break
         except OSError:
             time.sleep(0.05)
-    worst, end = 0.0, time.time() + 120
+    worst, t0 = 0.0, time.time()
+    end = t0 + 600                                       # background priority (0.27.0): on a loaded Mac it waits
     summ = os.path.join(SK, "summary.jsonl")
     while time.time() < end:
         t = time.perf_counter()
@@ -73,9 +74,12 @@ try:
         time.sleep(0.05)
     lines = len(open(summ).read().splitlines()) if os.path.exists(summ) else 0
     check("the summary of 4000 requests was written", lines == 4000, lines)
+    print(f"  summary of 4000 requests written {time.time() - t0:.0f} s after the gateway started (load "
+          f"{os.getloadavg()[0]:.0f}, background priority)")
     check("the gateway answered in under 0.3 s throughout", worst < 0.3, round(worst, 3))
     src = open(os.path.join(HERE, "shushkit-gateway.py")).read()
-    check("the gateway writes the summary in a separate process", '"nice", "-n", "15"' in src and "_summarize_apart()" in src)
+    check("the gateway writes the summary in a separate process, at background priority",
+          '_background([sys.executable, os.path.realpath(__file__), "summarize"])' in src and "_summarize_apart()" in src)
     ps = subprocess.run(["pgrep", "-f", home + ".*shushkit-gateway.py summarize"], capture_output=True, text=True).stdout.split()
     check("the summary process has finished", not ps, ps)
 finally:

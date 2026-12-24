@@ -27,7 +27,12 @@ PASS means the made-up personal data in a test request was masked before it was 
 
 On macOS, Shushkit adds a background service (`~/Library/LaunchAgents/dev.shushkit.gateway.plist`) that
 keeps the gateway running, restarts it if it stops, and moves it to a new version without dropping
-requests. `shushkit stop` removes the service.
+requests. `shushkit stop` removes the service. The gateway runs at the priority of a program started from a
+terminal, since a request waits on it; what it does for itself (the summary for the report, the daily
+recheck) runs at background priority. Changing a setting that has nothing to do with masking (the front, the
+report's days, the upstream address or port, private folders, keeping the record) doesn't mask open
+conversations again; any other setting does. A gateway that ends always leaves a line in
+`~/.shushkit/gateway.log` saying why, or, if it was killed outright, the service's line that it is gone.
 
 You can also protect Codex with `/shushkit:codex on`, and your other AI apps' MCP servers (Slack, databases,
 drives) with `/shushkit:mcp protect`.

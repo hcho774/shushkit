@@ -147,7 +147,8 @@ client_on = threading.Event()
 def client():
     while not stop.is_set():
         if client_on.is_set():
-            log.append((time.time(), post()))
+            t = time.time()                              # when it was sent: one sent before a gateway took over
+            log.append((t, post()))                      # may still be answered by the front on a loaded Mac
         time.sleep(0.05)
 
 
@@ -185,16 +186,18 @@ try:
     n0 = len(log)
     os.kill(g1.pid, signal.SIGKILL)
     g1.wait()
+    t_kill = time.time()                                 # one sent as it died may be reset: that's the kill
     time.sleep(1.5)
-    during = [r for _, r in log[n0:]]
+    during = [r for t, r in log[max(0, n0 - 5):] if t >= t_kill]    # sent after the kill
     check("killed: no request refused", during and not any(r[0] == "refused" for r in during),
           [r[0] for r in during][:10])
     check("…the front asks to retry (a restart looks like a short delay)",
           during and all(r[0] == 503 and r[1] == "true" for r in during), [r[:2] for r in during][:5])
     g2 = start_gateway()
+    t_up = time.time()
     procs.append(g2)
     time.sleep(1.5)
-    after = [r for _, r in log[-20:]]
+    after = [r for t, r in log[-40:] if t >= t_up]
     check("a gateway started again takes over at once", after and all(r[0] == 200 for r in after),
           [r[:2] for r in after][:5])
     check("nobody was told the gateway is down during a short outage",

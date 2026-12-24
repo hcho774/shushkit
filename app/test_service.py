@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """The background service (macOS launchd) owns the gateway: it brings a killed gateway back, survives its
-own restart, moves to a new release without refusing a request, and `stop` ends it. Uses a throwaway HOME,
+own restart, moves to a new release without refusing a request, and `stop` ends it. 0.27.0: it runs at normal
+priority (its summary process in the background band), moves an older service out of the background band, and
+a gateway that ends is always explained in gateway.log. Uses a throwaway HOME,
 port and launchd label, so the real service is never touched. Run: python3 test_service.py"""
 import http.client
 import json
@@ -79,6 +81,33 @@ def loaded():
     return subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True).returncode == 0
 
 
+def pri(p):
+    """Scheduling priority (macOS: 31 a program started from a terminal, 4 the background band)."""
+    try:
+        return int(subprocess.run(["ps", "-o", "pri=", "-p", str(p)], capture_output=True, text=True).stdout.strip())
+    except ValueError:
+        return None
+
+
+def logtext():
+    try:
+        return open(os.path.join(home, ".shushkit", "gateway.log")).read()
+    except OSError:
+        return ""
+
+
+def summary_seen(secs=15):
+    """The gateway's summary process (started soon after the gateway starts): its priority while it runs."""
+    end = time.time() + secs
+    while time.time() < end:
+        out = subprocess.run(["ps", "-axo", "pid=,pri=,command="], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            if os.path.realpath(GW) in line and line.rstrip().endswith(" summarize"):
+                return int(line.split()[1])
+        time.sleep(0.03)
+    return None
+
+
 def supervisor():
     out = subprocess.run(["pgrep", "-f", GW + " supervise"], capture_output=True, text=True).stdout.split()
     return [int(x) for x in out]
@@ -92,6 +121,12 @@ try:
         print(open(os.path.join(home, ".shushkit", "gateway.log")).read()[-1500:])
         raise SystemExit(1)
     check("the service started the gateway", p1)
+    # 0.27.0: the gateway serves at normal priority; what it starts for itself stays in the background band
+    check("the service runs at normal priority (not the background band)", all((pri(x) or 0) >= 20 for x in supervisor()),
+          [(x, pri(x)) for x in supervisor()])
+    check(f"the gateway it started runs at normal priority ({pri(p1)})", (pri(p1) or 0) >= 20, pri(p1))
+    sp = summary_seen(45)                                # the first summary: 30 s after the gateway starts
+    check(f"the gateway's summary process runs in the background band ({sp})", sp is not None and sp < 20, sp)
 
     if FRONT:
         check("the front listens behind the gateway", wait(lambda: "front: listening" in
@@ -121,6 +156,10 @@ try:
     p2 = wait(lambda: pid() if pid() not in (None, p1) else None, 10 * SLOW)
     check("a killed gateway is back within seconds", p2, time.time() - t)
     check(f"  …within {5 * SLOW} seconds", p2 and time.time() - t < 5 * SLOW, round(time.time() - t, 1))
+    check(f"the gateway started after the kill runs at normal priority ({pri(p2) if p2 else None})",
+          p2 and (pri(p2) or 0) >= 20)
+    check("the kill is in gateway.log (the service saw it end without a reason)",
+          wait(lambda: f"gateway pid {p1} is gone without a reason logged" in logtext(), 10 * SLOW))
     time.sleep(0.5)
     killed.append(1)
     kt.join()
@@ -185,12 +224,50 @@ try:
         print("p2", p2, "p3", p3)
         print(open(os.path.join(home, ".shushkit", "gateway.log")).read()[-1500:])
 
+    # a service installed before 0.27.0 ran as a launchd "Background" job: its gateway at the lowest priority
+    plist = os.path.join(home, "Library", "LaunchAgents", LABEL + ".plist")
+    import plistlib
+    with open(plist, "rb") as f:
+        d = plistlib.load(f)
+    d["ProcessType"] = "Background"
+    with open(plist, "wb") as f:
+        plistlib.dump(d, f)
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", plist], capture_output=True)
+    sv = wait(supervisor, 10)
+    os.kill(pid(), 9)                                    # the gateway it starts now is in the background band
+    p4 = wait(lambda: pid() if pid() not in (None, p3) else None, 15 * SLOW)
+    check(f"(set up) an old service: its gateway in the background band ({pri(p4) if p4 else None})",
+          p4 and (pri(p4) or 99) < 20)
+    fails, done = [], []
+    th = threading.Thread(target=hammer)
+    th.start()
+    o = cli_run("ensure")                                # a session starts with this release
+    p5 = wait(lambda: pid() if pid() not in (None, p4) else None, 30 * SLOW)
+    time.sleep(0.5)
+    done.append(1)
+    th.join()
+    with open(plist, "rb") as f:
+        check("a session moves the service out of the background band", plistlib.load(f).get("ProcessType") == "Interactive")
+    check("the service then replaces its gateway with one at normal priority",
+          p5 and (pri(p5) or 0) >= 20 and all((pri(x) or 0) >= 20 for x in supervisor()),
+          (p5, pri(p5) if p5 else None, [(x, pri(x)) for x in supervisor()]))
+    check("no request refused meanwhile", not fails, fails[:5])
+    check("that gateway's end was a handover, not a vanishing", f"gateway pid {p4} is gone without" not in logtext())
+    # a signal that ends it without a word before 0.27.0: now said in gateway.log, and the service brings it back
+    os.kill(p5, 1)
+    p6 = wait(lambda: pid() if pid() not in (None, p5) else None, 15 * SLOW)
+    log = logtext()
+    check("SIGHUP: the gateway says so before it ends", f"gateway pid {p5} ending: signal SIGHUP" in log)
+    check("  …and the service doesn't call it a vanishing", f"gateway pid {p5} is gone without" not in log)
+    check("  …and a gateway at normal priority is back", p6 and (pri(p6) or 0) >= 20, p6)
+
     cli_run("stop")
     time.sleep(3)
     check("stop: service gone, nothing restarts the gateway", not loaded() and not pid() and
           not os.path.exists(os.path.join(home, "Library", "LaunchAgents", LABEL + ".plist")))
     log = open(os.path.join(home, ".shushkit", "gateway.log")).read()
-    check("no tracebacks in the log", "Traceback" not in log, log[-800:])
+    check("no tracebacks in the log", "Traceback" not in log and "Fatal Python error" not in log, log[-800:])
     check("the front never answered while a gateway ran", "was answering while a gateway runs" not in log)
 finally:
     subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
