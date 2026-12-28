@@ -88,6 +88,29 @@ def _settings_on(url):
     return False
 
 
+def _not_here(url):
+    """Why this session is not going through the gateway when Shushkit is on somewhere: its own address is empty or
+    another one, or the settings file it reads lacks ours (another app may change a file of its own). "" if none of
+    these: then it only started before Shushkit was on, or Shushkit is off."""
+    here = os.environ.get("ANTHROPIC_BASE_URL")
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    mine = os.path.join(d, "settings.json") if d else os.path.expanduser("~/.claude/settings.json")
+    try:
+        with open(mine, encoding="utf-8") as f:
+            in_file = (json.load(f).get("env") or {}).get("ANTHROPIC_BASE_URL")
+    except (OSError, ValueError, AttributeError):
+        in_file = None
+    if not _settings_on(url):
+        return ""
+    if here is not None and not here.strip():
+        return "its ANTHROPIC_BASE_URL is empty" + (f" ({mine} sets it to an empty value)." if in_file == "" else ".")
+    if here and here != url:
+        return f"it sends them to {urllib.parse.urlparse(here).hostname or here}."
+    if not here and in_file != url:
+        return f"it reads {mine}, which does not send it through Shushkit."
+    return ""
+
+
 def _load():
     try:
         with open(STATE, encoding="utf-8") as f:
@@ -144,7 +167,12 @@ def footer(sid, turn):
     else:
         first = not me.get("warned")
         me["warned"] = True
-        if _settings_on(url):
+        why = _not_here(url)
+        if why:
+            line = ("⚠ Shushkit: this session's requests are NOT going through Shushkit, so files the AI reads and "
+                    f"text you paste reach it unmasked: {why}" if first else
+                    "⚠ Shushkit: this session is NOT going through Shushkit.")
+        elif _settings_on(url):
             line = ("⚠ Shushkit: this session started before the gateway was on, so files the AI reads and text you "
                     "paste reach it unmasked. Open a new session to be fully protected." if first else
                     "⚠ Shushkit: not fully protected in this session. Open a new one.")

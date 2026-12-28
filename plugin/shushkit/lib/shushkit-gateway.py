@@ -1929,8 +1929,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 47
-VERSION = "0.27.0"                                       # the plugin's version: the same in plugin.json
+GENERATION = 48
+VERSION = "0.28.0"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
@@ -4895,13 +4895,48 @@ def selftest():
         sys.exit(1)
 
 
+def _session_route():
+    """Where this session's requests go, judged by this session alone: its own ANTHROPIC_BASE_URL and the settings
+    file it reads ($CLAUDE_CONFIG_DIR/settings.json, else ~/.claude/settings.json; another app can blank or change
+    the address in a file of its own). Returns (kind, why): kind is "this", "empty", "other", "before", "elsewhere"
+    or "off"; why says it in one sentence."""
+    import urllib.parse
+    here = os.environ.get("ANTHROPIC_BASE_URL")
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    mine = os.path.join(d, "settings.json") if d else os.path.expanduser("~/.claude/settings.json")
+    try:
+        in_file = _base_url(mine)
+    except (OSError, ValueError, AttributeError):
+        in_file = None
+    if here == _url():
+        return "this", "This session's requests go through Shushkit."
+    if here is not None and not here.strip():
+        return "empty", ("This session's requests are NOT going through Shushkit: ANTHROPIC_BASE_URL is empty in this "
+                         "session" + (f" ({mine} sets it to an empty value)" if in_file == "" else "") +
+                         ", so they go straight to the AI unmasked.")
+    if here:
+        host = urllib.parse.urlparse(here).hostname or here
+        return "other", f"This session's requests are NOT going through Shushkit: they go to {host}."
+    if in_file == _url():
+        return "before", "This session started before Shushkit was on: open a new session."
+    if is_on():
+        return "elsewhere", (f"This session's requests are NOT going through Shushkit: this session reads {mine}, which "
+                             "does not send it through Shushkit" + (" (it sets the address to an empty value)"
+                                                                     if in_file == "" else "") + ".")
+    return "off", "Shushkit is off."
+
+
 def statusline():
-    on = os.environ.get("ANTHROPIC_BASE_URL") == _url() or is_on()
+    kind, _ = _session_route()
     st = status(timeout=0.3)
-    if on and st:
+    if kind == "this" and st:
         print(f"🔒 Shushkit · {st['values_masked']} masked" + (f" · 🛡 {st['caught']} caught" if st.get("caught") else ""))
-    elif on:
+    elif kind == "this":
         print("⚠ Shushkit gateway not running")
+    elif kind in ("empty", "other", "elsewhere"):
+        print("⚠ Shushkit: this session is NOT going through it")
+    elif kind == "before":
+        print("⚠ Shushkit: open a new session")
     else:
         print("⚠ Shushkit gateway off")
 
@@ -4960,7 +4995,8 @@ def main():
             if done is True and is_on():
                 print("on")
     elif cmd == "session":                              # this Claude Code session (the caller's environment)
-        print("protected" if os.environ.get("ANTHROPIC_BASE_URL") == _url() else "unprotected" if is_on() else "off")
+        kind = _session_route()[0]
+        print("protected" if kind == "this" else "off" if kind == "off" else "unprotected")
     elif cmd == "show":
         n = next((int(x) for x in rest if x.isdigit()), None)
         if "--html" in rest:                             # from the chat: real values go to your browser only
@@ -5087,7 +5123,10 @@ def main():
         elif this:
             print(f"✅ This session is protected (level {lv}: {name}).")
         elif every or here:
-            print(f"⚠ Shushkit is on (level {lv}: {name}), but this session started before it was: open a new session.")
+            kind, why = _session_route()
+            if kind == "off":                            # on only in this folder (--here), which this session lacks
+                why = "This session started before it was: open a new session."
+            print(f"⚠ Shushkit is on (level {lv}: {name}), but " + why[0].lower() + why[1:])
         else:
             print("⚠ Shushkit is off: files the AI reads and text you paste reach it unmasked. Turn it on: shushkit on")
         print("  sessions:", "every new session" if every else "only in this folder" if here else "none",

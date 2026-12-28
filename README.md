@@ -204,6 +204,25 @@ it, so the model only ever sees tokens. What it doesn't do or can break:
 - Turning one on or off changes the system prompt once, so the next request isn't served from the prompt cache.
 - A file or MCP server that receives the real path gets the real path; only the model doesn't.
 
+## Names in data, by where they sit (off by default)
+
+`"name_slots": true` in `~/.shushkit/config.json` masks a person's name wherever the structure already says a name
+goes there, whole, whatever its case or script, without asking whether each value looks like a name:
+- a name column of a CSV, TSV, markdown, box-drawn or SQL result table, of an `INSERT`, and a JSON or YAML key or
+  a `key=value` log field: name, first/last/full name, customer, guest, payee, holder, cardholder, contact and the
+  like, and their Korean equivalents (이름, 성명, 예금주, 받는분...). A bare `name` column is masked where its value reads like a
+  person's name, so product and package names stay readable;
+- the other party of a bank or card statement line: the words after `ZELLE FROM`, `WIRE TO`, `PAYMENT FROM`,
+  `CHECK 1021`, `IND NAME:`, `보낸분`, `입금`... A merchant after `PAYMENT TO` is masked too;
+- a name masked once, again wherever it shows up in another case, order or spacing (`SMITH, JOHN`, `john smith`),
+  with the same token, so the model can still tell the people in the rows apart.
+
+Numbers, dates, amounts, ids, headers and code stay readable. Measured on made-up people the rules had never
+seen: 3 names in the clear out of 80,000 (Latin, Hangul, romanised Korean and mixed; title, lower and capital
+case; eight formats). Code, logs and configs with no person in them: no extra masking, except merchant names in
+statement lines. It only adds to what is masked without it. Turning it on masks every open conversation again
+once (its texts are remembered under the masking settings): do it when no session is busy.
+
 ## The daily recheck
 
 Once a day the background service re-reads what was sent since the last run, at the lowest priority the

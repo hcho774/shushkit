@@ -76,7 +76,7 @@ UNRELATED = [("front", True, False), ("summary_days", 30, 400), ("gateway_upstre
 MASKING = [("level", 4, 2), ("terms", ["Moerdijk Ltd"], ["Halvorsen AB"]), ("mask_username", True, False),
            ("mask_git_name", True, False), ("mask_handles", True, ["someone"]), ("mask_fields", ["note"], ["id"]),
            ("keep_fields", ["note"], ["id"]), ("mask", ["order \\d+"], ["Ticket \\d+"]), ("keep", ["Orsolya"], ["Anselm"]),
-           ("allow_images", True, False), ("recheck_mask", True, False), ("reversible", False, True),
+           ("allow_images", True, False), ("recheck_mask", True, False), ("reversible", False, True), ("name_slots", True, False),
            ("a_setting_added_later", 1, 2)]
 
 t0 = time.time()
@@ -112,11 +112,17 @@ if REL026 and os.path.exists(os.path.join(REL026, "shushkit-gateway.py")):
     m.db.close()
     G = load(home)
     m = G.Masker({"front": True}, path=db)
-    check(f"from 0.26.0: what it had learned is kept ({learned} values)", len(m.rev) == learned and learned > 0,
-          (len(m.rev), learned))
+    same_engine = O.MS.MASKING_FP == G.MS.MASKING_FP     # 0.27.0 kept 0.26.0's engine; 0.28.0 changed it
+    if same_engine:
+        check(f"from 0.26.0: what it had learned is kept ({learned} values)", len(m.rev) == learned and learned > 0,
+              (len(m.rev), learned))
     out, w = send(G, m, body)
-    check(f"from 0.26.0 with the front on: nothing masked again ({w['texts']} texts, {w['same']} taken over, "
-          f"{w['full']} checked in full)", w["new"] == 0 and w["same"] > 0 and w["full"] == 0, w)
+    if same_engine:
+        check(f"from 0.26.0 with the front on: nothing masked again ({w['texts']} texts, {w['same']} taken over, "
+              f"{w['full']} checked in full)", w["new"] == 0 and w["same"] > 0 and w["full"] == 0, w)
+    else:                                              # an engine update: carried over and checked, not masked again
+        check(f"from 0.26.0 (another engine) with the front on: carried over, nothing masked again ({w['texts']} "
+              f"texts, {w['carried']} carried)", w["new"] == 0 and w["carried"] > 0, w)
     check("... the same bytes as 0.26.0 sent", out == old_out)
     out2, w2 = send(G, m, body)
     check("... and the next turn needs nothing either", w2["new"] == 0 and w2["full"] == 0 and out2 == old_out, w2)

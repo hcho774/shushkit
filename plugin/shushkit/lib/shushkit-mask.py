@@ -117,6 +117,23 @@ def _tok(val, mapping, rev):
     """Same value -> same token on this machine, in every channel; guaranteed unique."""
     if val in rev:
         return rev[val]
+    c = _canon(val) if SLOTS else None
+    if c is not None:
+        d = _CANON.get(id(rev))
+        if d is None or d[0] is not rev:
+            _CANON.clear()
+            d = _CANON[id(rev)] = [rev, 0, {}]
+        if d[1] != len(rev):
+            for v, ph in list(rev.items())[d[1]:]:
+                k = _canon(v)
+                if k is not None:
+                    d[2].setdefault(k, ph)
+            d[1] = len(rev)
+        ph = d[2].get(c)
+        if ph is not None and ph in mapping:
+            rev[val] = ph
+            d[1] = len(rev)
+            return ph
     i = 0
     while True:
         ph = _digest(val, i)
@@ -685,6 +702,9 @@ def _field_spans(text, state):
             v = _value(text, m.end(), "")
             if v and v[2]:
                 kind = "user"
+        sk = _slot_kind(key) if SLOTS and m.group(4) != "=>" and _kind_on("name") else ""
+        if sk:                                     # a name key: the whole value, and the usual rules as well
+            out += _slot_field(text, m, sk, state)
         if not kind or not _kind_on(kind):
             pos = m.end()                          # look inside the value: body="{\"email\":…}"
             continue
@@ -770,6 +790,351 @@ def _is_personal(key):
     return _norm(key) != "name" and _sensitive(key) not in ("", "secret")
 
 
+# ───────────────────────── name slots (setting "name_slots", off by default) ─────────────────────────
+# Where the structure says "a name goes here" (a customer column, a payee key, the words after ZELLE FROM), the
+# whole value is masked, whatever its case or script, without asking whether it looks like a name. Nothing here
+# runs while the setting is off.
+SLOTS = False
+_SLOT_PERSON = _w("customer client guest patient payee payer holder cardholder accountholder beneficiary recipient "
+                  "sender contact attendee passenger tenant borrower applicant buyer employee remitter originator "
+                  "signer policyholder guarantor")
+_SLOT_NAMEY = _w("firstname lastname fullname middlename surname maidenname givenname familyname legalname forename "
+                 "customername guestname payeename holdername cardholdername contactname fname lname")
+_SLOT_ALONE = _w("first last given family forename")
+_SLOT_NOT = _w("id ids uuid key count number no email mail phone address url uri type status code ref date time at")
+_SLOT_LANG = [x for p in LANGS for k in ("person", "name") for x in (p.get("fields") or {}).get(k) or [] if not _ascii(x)]
+_SLOT_LANG += [x for p in LANGS for x in p.get("slot_fields") or []]
+_L_SLOT = re.compile(rf"^(?:{_alt(_SLOT_LANG)})(?:{_alt(_NAME_SUF)})?$") if _SLOT_LANG else None
+_SLOT_LETTERS = rf"[^\W\d_]"
+_SLOT_WORD = re.compile(rf"{_SLOT_LETTERS}+(?:['’\-]{_SLOT_LETTERS}+)*\.?")
+_FUNC = _w("the a an your my our their his her its this that these those it us me you them be which who whom someone "
+           "anyone everyone each every all any some no not and or of in on at by with as is are was were will")
+# words that start a sentence or a phrase, never a name (An, On, In, Bo, Ma are names too: they are not here)
+_DET = _w("the a your my our their his her its this that these those it we they you he she us me them is are was were "
+          "be been will would should could can may must not some any every each all which who whom whose what")
+_ID_LIKE = re.compile(r"^[A-Za-z]{0,6}[-_#:]?\d[\w-]*$|^[\w-]*\d[\w-]*$|^[0-9a-f-]{8,}$", re.I)
+
+
+def _slot_kind(key):
+    """"strong": every value of this column or key is a person's name (customer, payee, last_name, 예금주);
+    "name": a bare name column, masked where its value is shaped like a person's name; "" otherwise."""
+    key = str(key).strip().strip("\"'`")
+    if not key or _norm(key) in _KEEP_FIELDS:
+        return ""
+    if not _ascii(key):
+        return "strong" if _L_SLOT is not None and _L_SLOT.match(key) else ""
+    ws = _words(key)
+    if not ws:
+        return ""
+    last, flat = ws[-1], "".join(ws)
+    if last in _SLOT_NOT or last in _TAIL_OK:
+        return ""
+    if flat in ("name", "username", "displayname", "nickname", "screenname"):
+        return "name"
+    if flat in _SLOT_NAMEY or flat in _SLOT_ALONE:
+        return "strong"
+    if last == "name" and len(ws) > 1:
+        pre = ws[-2]
+        if pre in ("user", "display", "nick", "screen", "account", "login"):
+            return "name"                                  # a username is one word; a person's name is not
+        return "strong" if pre in _NAME_PRE or pre in _SLOT_PERSON or pre in ("customer", "holder") else ""
+    return "strong" if last in _SLOT_PERSON else ""
+
+
+def _first_last(key):
+    """"f" for a given-name column, "l" for a surname column: a row's two make one name to learn."""
+    flat = "".join(_words(str(key)))
+    return "f" if flat in ("firstname", "givenname", "fname", "forename", "first", "given") else \
+        "l" if flat in ("lastname", "surname", "familyname", "lname", "last", "family") else ""
+
+
+def _learn_pair(rev, f, l):
+    """A given name and a surname from one row: learned as one person, whatever words they are."""
+    f, l = f.strip().strip("\"'`"), l.strip().strip("\"'`")
+    if rev is not None and _slot_ok(f) and _slot_ok(l) and all(_SLOT_WORD.fullmatch(w) for w in (f + " " + l).split()):
+        _learned(rev)._add_name(f + " " + l, sure=True)
+
+
+# a literal, a format, a path or a file of a program, never a person
+_NOT_VALUE = re.compile(r"[%{}\\<>=();/*|$#\[\]^~]|^(?:none|nil|null|undefined|nan|true|false)$|\w\.\w{1,5}$|^\w+\.\w+", re.I)
+_SURE = set()                                              # values masked because a strong slot held them
+
+
+def _slot_ok(v):
+    """A value in a strong slot: masked unless it is plainly not a name (a number, a date, an id, a token, empty)."""
+    s = v.strip().strip("\"'`").replace("''", "'")
+    if not s or "⟦" in s or _ID_LIKE.match(s) or _NOT_VALUE.search(s) or re.fullmatch(r"(?i)n/a|-+|\?+|unknown|tbd", s):
+        return False                                       # a surname may be No, Na or O, a given name Ok: masked
+    if not any(c.isalpha() for c in s):
+        return False
+    if len(_SURE) > 50000:
+        _SURE.clear()
+    _SURE.add(s)
+    return True
+
+
+def _person_shaped(v):
+    """A bare name column's value that reads like a person's name: one to five words of letters (any case, any
+    script), no digits or code punctuation, not words of a product or a program."""
+    s = v.strip().strip("\"'`").replace("''", "'")
+    if not s or "⟦" in s or len(s) > 80 or re.search(r"[\d_/\\@=<>{}()\[\]$%#|*+]", s) or _NOT_VALUE.search(s):
+        return False
+    if not _ascii(s) and any(r.fullmatch(s) for r in _LANG_VALUE):
+        return True
+    ws = [w for w in re.split(r"[\s,]+", s) if w]
+    if not 1 <= len(ws) <= 5 or not all(_SLOT_WORD.fullmatch(w) for w in ws):
+        return False
+    _load_names()
+    low = [_plain(w) for w in ws]
+    if any(w in _TECH or w in _NOT_A_NAME or w in _THING for w in low):
+        return False
+    if len(ws) == 1:                                       # one word: a name we know, not written like a program's
+        return _script_name(s) or (not s.islower() and (low[0] in _FIRST or low[0] in _LAST))
+    return True
+
+
+_SLOT_W = rf"{_SLOT_LETTERS}+(?:['’\-]{_SLOT_LETTERS}+)*\.?"
+_SLOT_RUN = re.compile(rf"""{_SLOT_W}(?:,? {{1,2}}(?![\w$.\-]+\s*[:=]){_SLOT_W}){{0,5}}""")
+
+
+def _slot_field(text, m, sk, state):
+    """The value after a name key (customer=, "payee":, 예금주:) when it is a name: [(start, end)], or [] to leave it
+    to the usual rules. Unquoted, the name runs over its words (customer=john o'neil smith status=ok), not into a
+    sentence (customer: the order was late) or a program (name = user.name, f(name=X))."""
+    p = m.end()
+    if p >= len(text):
+        return []
+    if text[p] == "[":                                     # "guests": ["…", "…"]
+        stop = text.find("]", p)
+        out = []
+        for q in _QVAL.finditer(text, p, stop if stop >= 0 else len(text)):
+            g = next(i for i in (2, 3, 4, 5) if q.group(i) is not None)
+            if _slot_ok(q.group(g)) if sk == "strong" else _person_shaped(q.group(g)):
+                out.append(q.span(g))
+        return out
+    prog = m.group(4) == "=" and (re.search(r"\s=|=\s", m.group()) or
+                                  text[max(0, m.start() - 2):m.start()].strip()[-1:] in ("(", ","))
+    before = text[m.start() - 1] if m.start() else ""
+    if before and before in "`'\"" and m.group(3) and text[p:p + 1] == before:
+        return []                                          # `name:` is being talked about
+    qv = _QVAL.match(text, p)
+    if qv:
+        g = next(i for i in (2, 3, 4, 5) if qv.group(i) is not None)
+        s, e = qv.span(g)
+        if text[p] == "'" and re.match(_SLOT_LETTERS, text[e + 1:e + 2]):     # 'Ch'ang-min O'Neil': apostrophes inside
+            q2 = re.compile(r"'((?:[^'\n]|'(?=[^\W\d_]))*)'(?=[\s,;}\]]|$)").match(text, p)
+            if q2:
+                s, e = q2.span(1)
+        if sk == "name" and prog:
+            return []
+    else:
+        run = _SLOT_RUN.match(text, p)
+        if not run or prog or (state is not None and state.code) or _CODE.search(text[p:p + 60].split(";")[0]) \
+                or _DECL.search(text, max(0, m.start() - 12), m.start()):
+            return []
+        s, e = run.span()
+        if re.match(r"[\w\-.@/:#]", text[e:e + 1]):
+            return []                                      # holder=lock-3, contact=ops@: an identifier
+        words = list(re.finditer(r"[^\s,]+", text[s:e]))
+        for i, w in enumerate(words):                      # customer=JOHN or JANE: the name ends at "or"
+            if _plain(w.group()) in _DET or (i and _plain(w.group()) in ("or", "and")):
+                e = s + (words[i - 1].end() if i else 0)
+                break
+        if e <= s or _plain(words[0].group()) in _DET:
+            return []
+        if re.match(rf" {_SLOT_LETTERS}", text[e:e + 2]) and not re.match(r" [\w$.\-]+\s*[:=]", text[e:e + 64]):
+            return []                                      # more words: a sentence, not a name
+    val = text[s:e]
+    if sk == "name" and state is not None and state.code and " " not in val.strip():
+        return []
+    return [(s, e)] if val and (_slot_ok(val) if sk == "strong" else _person_shaped(val)) else []
+
+
+# bank and card statement lines: the words after these are the other party
+_BANK_MARK = re.compile(
+    r"(?i)(?<![^\W\d_])(?:"
+    r"(?:zelle|venmo|cash ?app|paypal|apple ?cash|interac|swish)(?: (?:payment|pmt|transfer|xfer|e-?transfer|inst xfer|instant))? (?:from|to)"
+    r"|(?:(?:online|mobile|bank|internal|external|instant|domestic|international|intl|outgoing|incoming|recurring|book)"
+    r" )?(?:payment|pmt|transfer|xfer|trnsfr|wire(?: transfer)?|ach(?: (?:credit|debit|payment|pmt|transfer))?|deposit|"
+    r"remittance|e-?transfer|direct deposit|bill ?pay(?:ment)?|p2p)(?: (?:sent|received))? (?:from|to)"
+    r"|(?:ind|indiv|individual|recv|receiver|beneficiary|bnf|orig(?:inator)?|payee|payer|remitter|sender|recipient|b/o|"
+    r"account holder|acct holder|cardholder)(?: name)? ?[:#]"
+    r"|payee|beneficiary"
+    r")[ \t]*")
+_BANK_CHECK = re.compile(r"(?<![^\W\d_])(?:CHECK|CHEQUE|CHK|[Cc]heck|[Cc]heque|[Cc]hk)(?: ?(?:No\.?|NO\.?|#)| )? ?#?\d{2,8} +")
+_BANK_STOP = _w("ref refno reference conf confirmation id trn txn trace on memo for via web ppd ccd tel transaction date "
+                "at ach from to and inc srv ser seq des descr co entry eff posted pending cleared paid deposited returned "
+                "void fee amount amt usd krw eur gbp jpy cad aud bal balance chk check card pos atm ending in xx xxxx last")
+# the other side of a transfer between one's own accounts: not a person
+_BANK_OWN = _w("savings saving checking chequing brokerage acct account accounts payroll loan mortgage ira roth credit "
+               "visa mastercard amex discover heloc escrow cd money market investment retirement treasury treas irs")
+_AMOUNT = re.compile(r"(?<![\w.:])[-+]?[$€£₩]?(?:\d{1,3}(?:[,.]\d{3})+|\d+)[.,]\d{2}(?![\d.:])|"
+                     r"(?i:conf|ref|trn|txn)\s*#?\s*\d{3,}|\d{1,3}(?:,\d{3})+원|\d+원")
+_KO_MARK = _KO_AFTER = _KO_LATIN = None
+_KO_NOT = set()
+
+
+def _tail_words(s, n):
+    """The last n words of s, with what separates them."""
+    ms = list(re.finditer(r"[^ ,]+", s))
+    return s[ms[-n].start():] if n <= len(ms) else s
+
+
+def _ko_rules():
+    global _KO_MARK, _KO_AFTER, _KO_NOT, _KO_LATIN
+    if _KO_MARK is None:
+        marks = [x for p in LANGS for x in p.get("slot_markers") or []]
+        after = [x for p in LANGS for x in p.get("slot_after") or []]
+        _KO_NOT = {x for p in LANGS for x in p.get("slot_not_names") or []}
+        sc = _SCRIPT or "가-힣"
+        _KO_MARK = re.compile(rf"(?<![{sc}])(?:{_alt(marks)})[ \t]*[:：]?[ \t]*") if marks else re.compile("(?!)")
+        _KO_AFTER = re.compile(rf"(?<![{sc}])([{sc}]{{2,5}})[ \t]*(?:{_alt(after)})(?![{sc}])") if after else re.compile("(?!)")
+        lat = r"[A-Za-z\u00C0-\u024F]+(?:['’\-][A-Za-z\u00C0-\u024F]+)*"
+        _KO_LATIN = re.compile(rf"((?:{lat},? {{1,2}}){{0,4}}{lat})[ \t]*(?:{_alt(after)})(?![{sc}])") if after else re.compile("(?!)")
+    return _KO_MARK, _KO_AFTER
+
+
+_SLOT_END = re.compile(r"""\s*(?:$|["'|;)\]]|,\s*["']|\s{2,}|\t|,?\s*[-+]?[$€£₩]?\d[\d,]*[.,]\d\d(?!\d))|"""
+                       r"""\s+(?i:ref|refno|reference|conf|confirmation|id|trn|txn|trace|web|ppd|ccd|memo)\b|\s+#?\d{5,}(?!\d)|"""
+                       r"""\s+(?i:on|at|dated)\s+\d""")
+
+
+def _runs_to_end(text, pos, n=4):
+    """From pos, a few more name words and then the end of the slot (so a short word before them is a name)."""
+    for _ in range(n + 1):
+        if _SLOT_END.match(text, pos):
+            return True
+        g = re.match(r",? {1,2}", text[pos:pos + 3])
+        m = _SLOT_WORD.match(text, pos + g.end()) if g else None
+        if not m:
+            return False
+        lw = m.group().rstrip(".").lower()
+        if lw in _DET or (lw in _BANK_STOP or lw in _FUNC) and (len(lw) > 3 or lw in ("and", "for", "the", "ref")):
+            return False
+        pos = m.end()
+    return False
+
+
+def _slot_words(text, p, need_case):
+    """The name slot starting at p: up to five words of letters (any case and script), with one 'LAST, FIRST'
+    comma; stops at a number, a reference or a word that is part of the line. (start, end) or None. A short word
+    that is also an English word (An, On, Bo) is part of the name when a name word follows it, or when it ends
+    the slot (SEO-YEON AN  -120.00); "ON 12/03", "and", "for rent" end it."""
+    words, end, comma, cut = [], p, False, p
+    i = p
+    while len(words) < 5:
+        m = _SLOT_WORD.match(text, i)
+        if not m:
+            break
+        w = m.group().rstrip(".")
+        lw = w.lower()
+        if lw in _DET or (not words and lw in _BANK_OWN):
+            break
+        if lw in _BANK_STOP or lw in _FUNC:
+            if len(lw) > 3 or lw in ("and", "for", "the", "ref", "fee", "pos", "atm", "chk", "amt", "usd", "eur", "krw"):
+                break
+            if not _runs_to_end(text, m.end()):
+                break
+        words.append(w)
+        end = m.end()
+        g = re.match(r"(,)? {1,2}(?=[^\W\d_])", text[end:end + 4])
+        if not g:
+            break
+        if g.group(1):
+            if comma or len(words) > 3:
+                break
+            comma, cut = True, end
+        i = end + g.end()
+    if not words:
+        return None
+    if comma and end <= cut + 1:
+        end = cut
+    if need_case and all(w.islower() for w in words):
+        return None                                        # "transfer to staging" in prose
+    return p, end
+
+
+_BANK_HINT = ("to ", "from ", "check", "chk", "cheque", "payee", "payer", "benef", "bnf", "holder", "ind", "recv",
+              "receiver", "orig", "remitter", "sender", "recipient", "b/o")
+
+
+def _bank_spans(text):
+    out = []
+    low = text.lower()
+    for rx in (_BANK_MARK, _BANK_CHECK) if any(h in low for h in _BANK_HINT) else ():
+        for m in rx.finditer(text):
+            if rx is _BANK_CHECK and not (m.group()[:2].isupper() or "#" in m.group() or _AMOUNT.search(text)):
+                continue                                   # "check 10 files": not a check number
+            need_case = not _AMOUNT.search(text) and not m.group().strip()[:3].isupper()
+            sp = _slot_words(text, m.end(), need_case)
+            if sp:
+                out.append(sp)
+    if _SCRIPT and not text.isascii():
+        mark, after = _ko_rules()
+        sc = _SCRIPT
+        for m in mark.finditer(text):
+            n = re.match(rf"[{sc}]{{2,5}}", text[m.end():])
+            if n and n.group() not in _KO_NOT:
+                out.append((m.end(), m.end() + n.end()))
+            elif not n:
+                sp = _slot_words(text, m.end(), False)
+                if sp:
+                    out.append(sp)
+        for m in after.finditer(text):
+            w = m.group(1)                                     # 급여 입금, 예금이자 입금: not a name; 사공이자 입금: one
+            if w not in _KO_NOT and not any(w.endswith(x) and (len(w) - len(x) > 2 or w[:-len(x)] in _KO_NOT)
+                                            for x in _KO_NOT):
+                out.append(m.span(1))
+        for m in _KO_LATIN.finditer(text):                    # a name in Latin letters, then 입금
+            ws = re.split(r"[ ,]+", m.group(1))
+            keep = []
+            for w in reversed(ws):
+                lw = w.lower()
+                if lw in _BANK_STOP and len(lw) > 3 or lw in _DET or lw in _BANK_OWN or lw.upper() in _KO_NOT:
+                    break
+                keep.append(w)
+            if keep:
+                out.append((m.end(1) - len(_tail_words(m.group(1), len(keep))), m.end(1)))
+    return out
+
+
+def _neighbour_ok(w):
+    p = _plain(w)
+    return len(p) >= 3 and p not in _TECH and p not in _FUNC and p not in _BANK_STOP and p not in _BANK_OWN
+
+
+def _slot_extend(scan, spans):
+    """A name masked in part is masked whole: the surname next to a masked first name (JOHN ⟦X⟧ / ⟦X⟧ SMITH)."""
+    _load_names()
+    out = []
+    for s, e in spans:
+        piece = scan[s:e]
+        if not _SLOT_WORD.fullmatch(piece) or len(piece) < 2:
+            out.append((s, e))
+            continue
+        m = re.match(rf" ({_SLOT_LETTERS}+(?:['’\-]{_SLOT_LETTERS}+)*)(?![\w'’\-])", scan[e:e + 40])
+        if m and _neighbour_ok(m.group(1)) and \
+                (_plain(m.group(1)) in _LAST or _plain(m.group(1)) in _FIRST) and (m.group(1).isupper() == piece.isupper()):
+            e += m.end()
+        m = re.search(rf"(?<![\w'’\-])({_SLOT_LETTERS}+)(,? )$", scan[max(0, s - 40):s])
+        if m and _neighbour_ok(m.group(1)) and \
+                (_plain(m.group(1)) in _FIRST or _plain(m.group(1)) in _LAST) and (m.group(1).isupper() == piece.isupper()):
+            s -= len(m.group(0))
+        out.append((s, e))
+    return out
+
+
+_CANON = {}
+
+
+def _canon(val):
+    """The same person written in another case, order or spacing (SMITH, JOHN / john smith) gets one token."""
+    if not SLOTS or len(val) > 80 or not _person_shaped(val):
+        return None
+    ws = sorted(_plain(w) for w in re.split(r"[\s,]+", val) if w)
+    return " ".join(ws) if len(ws) >= 2 or not _ascii(val) else None
+
+
 # ───────────────────────── tables ─────────────────────────
 _CELL_HEAD = re.compile(r"""^["'`]?[A-Za-z_""" + _SCRIPT + r"""][\w $.()""" + _SCRIPT + r"""-]{0,40}["'`]?$""")
 _PLAIN_VAL = re.compile(r"^[\s\d.,:$%+\-/TZ]*$|^(?:null|true|false|yes|no|\\n|y|n)$", re.I)
@@ -778,11 +1143,11 @@ _CSVCELL = re.compile(r'"(?:[^"]|"")*"|[^,]*')
 
 class State:
     """What the masker remembers from one line to the next: an open table, a key waiting for its value."""
-    __slots__ = ("pending", "delim", "cols", "md", "code", "envrun", "held", "sql")
+    __slots__ = ("pending", "delim", "cols", "md", "code", "envrun", "held", "sql", "slot", "pair", "rev")
 
     def __init__(self):
         self.pending, self.delim, self.cols, self.md, self.code, self.envrun = "", "", None, False, False, 0
-        self.held, self.sql = [], None
+        self.held, self.sql, self.slot, self.pair, self.rev = [], None, None, None, None
 
 
 def _cells(text, d):
@@ -825,7 +1190,8 @@ def _table_spans(text, state):
     """Mask rows by their column header. Returns (spans, in_table)."""
     if state.cols is not None:
         s = text.strip()
-        if s and not s.strip("+-|=: "):            # +----+----+ border
+        if s and not s.strip("+-|=: " + ("\u2500\u2502\u250c\u2510\u2514\u2518\u251c\u2524\u252c\u2534\u253c\u2550\u2551"
+                                          "\u2554\u2557\u255a\u255d\u2560\u2563\u2566\u2569\u256c" if SLOTS else "")):
             if "|" in s and "-" in s and "+" not in s:
                 state.md = True                    # |---|---| : a table someone wrote, not a query result
             return [], True
@@ -834,8 +1200,14 @@ def _table_spans(text, state):
             if state.delim != "," and _is_header(text, cells):
                 return _open(text, cells, state.delim, state)
             out = []
-            for (a, b), (kind, keep) in zip(cells, state.cols):
+            if state.pair:
+                _learn_pair(state.rev, text[slice(*cells[state.pair[0]])], text[slice(*cells[state.pair[1]])])
+            for i, ((a, b), (kind, keep)) in enumerate(zip(cells, state.cols)):
                 v = text[a:b]
+                sk = state.slot[i] if state.slot else ""
+                if sk and v.strip() and (_slot_ok(v) if sk == "strong" else _person_shaped(v)):
+                    out.append((a, b))             # a name column: the whole cell, whatever it looks like (No, Ok)
+                    continue
                 if not v.strip() or _norm(v) in _STOP:
                     continue
                 if state.md:                       # written by a person: only the columns named for such data
@@ -845,7 +1217,7 @@ def _table_spans(text, state):
                     out.append((a, b))
             return out, True
         state.cols = None
-    for d in ("|", "\t", ","):
+    for d in ("|", "\t", ",") + (("\u2502", "\u2551") if SLOTS else ()):
         if text.count(d) >= (1 if d != "," else 2):
             cells = _cells(text, d)
             if _is_header(text, cells) and not (d == "," and re.search(r", ", text)):
@@ -898,6 +1270,16 @@ def _sql_tuple(text, p):
     return None, p
 
 
+def _sql_hit(v, k):
+    if k[0][:1] == "\0":                                   # a name column (setting name_slots), then as before
+        if _slot_ok(v) if k[0][:2] == "\0s" else _person_shaped(v):
+            return True
+        k = k[3]
+        if not k:
+            return False
+    return not _PLAIN_VAL.match(v) and not _skip_value(k[0], k[1], v, True, k[2])
+
+
 def _sql_spans(text, state=None):
     """INSERT INTO t (name, email, …) VALUES ('…', '…'), (…): the column list names each value the way a header
     names the cells of a table. Only columns named for such data are masked (an INSERT is written by someone:
@@ -919,6 +1301,9 @@ def _sql_spans(text, state=None):
         cols = [c.strip().strip("`\"[] ") for c in m.group(1).split(",")]
         personal = any(_is_personal(c) for c in cols)    # name next to phone or email: a person's name
         kinds = [(c, k, personal) if k and _kind_on(k) else None for c, k in ((c, _col_kind(c)) for c in cols)]
+        if SLOTS:
+            kinds = [("\0" + sk[:1] + c, "name", personal, k) if sk and _kind_on("name") else k
+                     for k, sk, c in zip(kinds, (_slot_kind(c) for c in cols), cols)]
         p = m.end()
         if not any(kinds):
             return out
@@ -927,8 +1312,11 @@ def _sql_spans(text, state=None):
         if vals is None:
             break
         if len(vals) == len(kinds):
-            out += [(a, b) for (a, b), k in zip(vals, kinds)
-                    if k and b > a and not _PLAIN_VAL.match(text[a:b]) and not _skip_value(k[0], k[1], text[a:b], True, k[2])]
+            if SLOTS and state is not None and state.rev is not None:
+                fl = [_first_last(k[0][2:] if k and k[0][:1] == "\0" else "") for k in kinds]
+                if "f" in fl and "l" in fl:
+                    _learn_pair(state.rev, text[slice(*vals[fl.index("f")])], text[slice(*vals[fl.index("l")])])
+            out += [(a, b) for (a, b), k in zip(vals, kinds) if k and b > a and _sql_hit(text[a:b], k)]
         p = q
         m = re.match(r"\s*,\s*", text[p:])
         if not m:
@@ -943,12 +1331,17 @@ def _sql_spans(text, state=None):
 def _is_header(text, cells):
     heads = [text[a:b] for a, b in cells if b > a]
     return (len(heads) >= 2 and all(_CELL_HEAD.match(h) for h in heads) and len(set(heads)) == len(heads)
-            and all(len(h.split()) <= 3 for h in heads) and any(_col_kind(h) for h in heads))
+            and all(len(h.split()) <= 3 for h in heads) and any(_col_kind(h) or SLOTS and _slot_kind(h) for h in heads))
 
 
 def _open(text, cells, d, state):
     state.delim, state.md = d, False
     state.cols = [(_col_kind(text[a:b]), keep_field(text[a:b].strip("\"'` ")) or b <= a) for a, b in cells]
+    state.slot = [_slot_kind(text[a:b]) if b > a else "" for a, b in cells] if SLOTS else None
+    if state.slot is not None and not any(state.slot):
+        state.slot = None
+    fl = [_first_last(text[a:b]) for a, b in cells] if state.slot else []
+    state.pair = (fl.index("f"), fl.index("l")) if "f" in fl and "l" in fl else None
     return [], True
 
 
@@ -1037,10 +1430,13 @@ class Learned:
         self.rev, self.n, self.idx, self.tails = rev, 0, {}, set()
         self.script = False                       # a learned value in a script with particles
         self.old = 0 if id(rev) in _CURRENT else len(rev)
+        self.slots, self.cidx = SLOTS, {}         # name slots: names in any case, order and spacing
 
     def _add(self, v, old=False):
         digits = "".join(c for c in v if c.isdigit())
         whole = _script_name(v)                   # a full name in a script without spaces is one word
+        if self.slots and not old:
+            self._add_name(v, sure=v in _SURE and all(_SLOT_WORD.fullmatch(w) for w in re.split(r"[\s,]+", v) if w))
         if not whole and (len(v) < 5 or not (" " in v or "@" in v or len(digits) >= 7)):
             return                                # "admin" learned from user=admin must not spread
         if len(v) > 200 or _PLAIN_DATE.match(v):
@@ -1069,6 +1465,31 @@ class Learned:
                     if person:
                         self._index(w)
 
+    def _add_name(self, v, sure=False):
+        """A person's name learned anywhere is found again in another case (SMITH / Smith), order (SMITH, JOHN)
+        or spacing, as whole words."""
+        if not (sure or _person_shaped(v)) or len(v) > 80:
+            return
+        ws = [w for w in re.split(r"[\s,]+", v) if w]
+        if len(ws) == 1:
+            if _ascii(v) or len(v) < 2:
+                return                            # one Latin word alone: too likely an ordinary word
+        if len(ws) > 4:
+            return
+        if "ß" in v:                                       # WEISSMÜLLER is Weißmüller in capitals
+            self._add_name(v.replace("ß", "ss"), sure)
+        if "ı" in v or "İ" in v:                           # BARIŞ is Barış in capitals (dotless i)
+            self._add_name(v.replace("ı", "i").replace("İ", "I"), sure)
+        for order in dict.fromkeys((tuple(ws), tuple(ws[1:] + ws[:1]), tuple(ws[-1:] + ws[:-1]))):
+            pat = r"[ \t]*,?[ \t]+".join(re.escape(w) for w in order)
+            after = r"(?![^\W_])" if _ascii(order[-1]) or not _PARTICLES else rf"(?:(?![^\W_])|(?={_alt(_PARTICLES)}))"
+            rx = re.compile(rf"(?<![^\W_]){pat}{after}", re.I)
+            first = re.match(r"\w+", order[0].lower())
+            if first:
+                b = self.cidx.setdefault(first.group(), [])
+                if rx.pattern not in (x.pattern for x in b):
+                    b.append(rx)
+
     def _index(self, v):
         # composed and decomposed Unicode (macOS file names are decomposed) are the same value
         for form in dict.fromkeys((v, unicodedata.normalize("NFC", v), unicodedata.normalize("NFD", v))):
@@ -1093,9 +1514,23 @@ class Learned:
                             v[-1].isalnum() and e < len(text) and text[e].isalnum()
                             and text[e].isascii() == v[-1].isascii() and not _particle_at(text, e)):
                         out.append((m.start(), e))
+        if self.cidx:
+            for m in re.finditer(r"\w+", text):
+                for rx in self.cidx.get(m.group().lower(), ()):
+                    hit = rx.match(text, m.start())
+                    if hit:
+                        out.append(hit.span())
         if self.tails:
             out += [m.span(1) for m in _TAIL.finditer(text) if m.group(1) in self.tails]
         return out
+
+
+def _learned(rev):
+    lk = _LEARNED.get(id(rev))
+    if lk is None or lk.rev is not rev or lk.slots != SLOTS:
+        _LEARNED.clear()
+        lk = _LEARNED[id(rev)] = Learned(rev)
+    return lk
 
 
 def _script_name(v):
@@ -1200,10 +1635,14 @@ def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None
             return e.group(1) + e.group(3) + _tok(e.group(4), mapping, rev) + e.group(3)
     scan = _ANSI.sub(lambda m: " " * len(m.group()), text) if "\x1b" in text else text
     scan = TOKEN_RE.sub(lambda m: "⟦" + " " * (len(m.group()) - 2) + "⟧", scan)   # already masked
+    if state is not None and SLOTS:
+        state.rev = rev
     spans, in_table = _table_spans(scan, state) if state is not None else ([], False)
     if not (in_table and state.cols is not None and not spans):
         spans += _field_spans(scan, state)
     spans += _sql_spans(scan, state)
+    if SLOTS and _kind_on("name"):
+        spans += _bank_spans(scan)
     spans += _plain_spans(scan)
     spans += _encoded_spans(scan)
     for r in mask_res:                            # user patterns + strict
@@ -1211,10 +1650,7 @@ def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None
     if use_ner:
         for v in _ner_spans(scan):
             spans += [m.span() for m in re.finditer(re.escape(v), scan)]
-    lk = _LEARNED.get(id(rev))
-    if lk is None or lk.rev is not rev:
-        _LEARNED.clear()
-        lk = _LEARNED[id(rev)] = Learned(rev)
+    lk = _learned(rev)
     spans += lk.spans(scan) if TIER >= 3 else [(a, b) for a, b in lk.spans(scan) if _contact(scan[a:b])]
     clean = []
     for s, e in spans:
@@ -1226,6 +1662,8 @@ def _mask_line(text, mapping, rev, mask_res, keep_res, use_ner=False, state=None
             clean.append((s, e))
     if not clean:
         return text
+    if SLOTS and _kind_on("name"):
+        clean = _slot_extend(scan, clean)
     clean.sort()
     out, pos = [], 0
     cs, ce = clean[0]
@@ -1290,9 +1728,9 @@ def mask_json(obj, mapping, rev, mask_res=(), keep_res=(), force=False):
             elif isinstance(v, dict):
                 out[k2] = rec(v)
             elif isinstance(v, list):
-                out[k2] = [rec(x, not isinstance(x, (dict, list)) and bool(_sensitive(k))) for x in v]
+                out[k2] = [rec(x, not isinstance(x, (dict, list)) and (bool(_sensitive(k)) or _slot_str(k, x))) for x in v]
             else:
-                out[k2] = rec(v, _deny(k, v))
+                out[k2] = rec(v, _deny(k, v) or _slot_str(k, v))
         return out
     if isinstance(obj, list):
         return [rec(v, force) for v in obj]
@@ -1305,6 +1743,11 @@ def mask_json(obj, mapping, rev, mask_res=(), keep_res=(), force=False):
     if force and isinstance(obj, (int, float)) and not isinstance(obj, bool):
         return _tok(str(obj), mapping, rev)
     return obj
+
+
+def _slot_str(key, v):
+    sk = _slot_kind(key) if SLOTS and isinstance(v, str) else ""
+    return bool(sk) and (_slot_ok(v) if sk == "strong" else _person_shaped(v))
 
 
 def _deny(key, v):
@@ -1406,15 +1849,23 @@ def _auto_json(node, edits, t, mapping, rev, mask_res, keep_res):
         elif n[0] == "o":
             person = any(_is_personal(k) and v is not None and v[0] in "sn" and _norm(v[1]) and _norm(v[1]) not in _STOP
                          for k, _, v in n[1])
+            pair = {}
             for k, span, v in n[1]:
                 if not k.isidentifier():
                     scan(k, *span)
                 kind = _sensitive(k)
-                for x in v[1] if v is not None and v[0] == "a" and kind else [v]:
+                sk = _slot_kind(k) if SLOTS and _kind_on("name") else ""
+                if sk and v is not None and v[0] == "s" and _first_last(k):
+                    pair[_first_last(k)] = v[1]
+                for x in v[1] if v is not None and v[0] == "a" and (kind or sk) else [v]:
                     if x is None or x[0] in "ao":
                         todo.append(x)
                         continue
                     val = x[1]
+                    if sk and x[0] == "s" and "⟦" not in val and \
+                            (_slot_ok(val) if sk == "strong" else _person_shaped(val)) and not any(r.search(val) for r in keep_res):
+                        edits.append((x[2], x[3], _tok(val, mapping, rev)))     # a name key: the whole value
+                        continue
                     if x[0] == "s":
                         hit = not keep_field(k) if person else bool(kind)
                     else:
@@ -1424,6 +1875,8 @@ def _auto_json(node, edits, t, mapping, rev, mask_res, keep_res):
                         edits.append((x[2], x[3], _tok(val, mapping, rev)))
                     elif x[0] == "s":
                         scan(val, x[2], x[3])
+            if len(pair) == 2:
+                _learn_pair(rev, pair["f"], pair["l"])
 
 
 # ───────────────────────── a printed environment ─────────────────────────
@@ -1575,10 +2028,11 @@ def _compile(pats):
 
 def setup(cfg, level):
     """Apply config to the engine. Returns (mask_res, keep_res)."""
-    global _STRICT_FIELDS, TIER
+    global _STRICT_FIELDS, TIER, SLOTS
     set_fields(cfg.get("mask_fields", []), cfg.get("keep_fields", []))
     TIER = tier(level)
     _STRICT_FIELDS = TIER >= 5
+    SLOTS = bool(cfg.get("name_slots"))
     return (_compile(cfg.get("mask", [])) + (_terms(cfg) if TIER >= 4 else []) + (_STRICT if TIER >= 5 else []),
             _compile(cfg.get("keep", [])))
 
