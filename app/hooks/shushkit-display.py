@@ -105,6 +105,14 @@ def _not_here(url):
     if here is not None and not here.strip():
         return "its ANTHROPIC_BASE_URL is empty" + (f" ({mine} sets it to an empty value)." if in_file == "" else ".")
     if here and here != url:
+        folder = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        try:
+            with open(os.path.join(HOME, "here-off.json"), encoding="utf-8") as f:
+                off_here = json.load(f).get(os.path.join(os.path.realpath(folder), ".claude", "settings.local.json"))
+        except (OSError, ValueError, AttributeError):
+            off_here = None
+        if off_here and off_here == here.rstrip("/"):
+            return "offhere"                             # off in this folder on purpose
         return f"it sends them to {urllib.parse.urlparse(here).hostname or here}."
     if not here and in_file != url:
         return f"it reads {mine}, which does not send it through Shushkit."
@@ -168,7 +176,10 @@ def footer(sid, turn):
         first = not me.get("warned")
         me["warned"] = True
         why = _not_here(url)
-        if why:
+        if why == "offhere":
+            line = ("Shushkit is off in this folder (`shushkit off --here`): this session talks to the AI directly. "
+                    "`shushkit on --here` undoes it." if first else "")
+        elif why:
             line = ("⚠ Shushkit: this session's requests are NOT going through Shushkit, so files the AI reads and "
                     f"text you paste reach it unmasked: {why}" if first else
                     "⚠ Shushkit: this session is NOT going through Shushkit.")

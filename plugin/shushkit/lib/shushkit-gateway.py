@@ -14,8 +14,8 @@ It holds no credentials: your own login or API key is forwarded as is. It listen
 
     shushkit run [claude args…]   one Claude Code session through the gateway (try this first)
     shushkit on | off             every new Claude Code session, via ~/.claude/settings.json (backed up)
-    shushkit on --here            only sessions in this project folder (.claude/settings.local.json);
-                                   also `off --here`. Works in apps that run Claude Code for you.
+    shushkit on --here            only sessions in this project folder (.claude/settings.local.json)
+    shushkit off --here           sessions in this folder go to the AI directly; Shushkit stays on elsewhere
     shushkit off --everywhere     every file `on` ever changed
     shushkit status               is it on, is it running, what has it masked (counts only)
     shushkit show [N]             what the AI actually received in the last N requests, tokens next to
@@ -1929,8 +1929,8 @@ def status(port=None, timeout=1.0):
 
 # Raised with every release. Sessions opened before an update keep running the old copy of the plugin;
 # they must not stop a newer gateway that sessions opened after it are using.
-GENERATION = 48
-VERSION = "0.28.0"                                       # the plugin's version: the same in plugin.json
+GENERATION = 49
+VERSION = "0.29.0"                                       # the plugin's version: the same in plugin.json
 
 
 def _keep(st):
@@ -2011,7 +2011,8 @@ def ensure(now=False, renew=None):
             if st:
                 return st
             time.sleep(0.1)
-        return None
+        # the service starts a gateway only while Shushkit is in use: `shushkit on` from the off state asks for one
+        # before the settings say so. Start it here; the service looks after it from then on.
     st = status()
     if st and _keep(st) and not (renew and st.get("pid") == renew):
         return st
@@ -2228,6 +2229,22 @@ def _in_use():
     return is_on() or any(os.path.exists(x) for x in _ours()) or bool(os.environ.get("SHUSHKIT_SERVICE_LABEL"))
 
 
+# After `shushkit off`, sessions opened before it still carry the gateway's address, for as long as they live (Orca
+# keeps sessions for days). The gateway keeps serving them: the service starts it again whenever it is down while
+# anything used it in the last KEEP_SERVING days, or something knocked on the port just now (the front saw it).
+KEEP_SERVING = 30 * 86400
+_KNOCK = [0.0]                                           # when the front last got a request for the model
+
+
+def _still_used():
+    try:
+        if time.time() - os.path.getmtime(TIMING) < KEEP_SERVING:
+            return True
+    except OSError:
+        pass
+    return time.time() - _KNOCK[0] < 120
+
+
 VERSIONS = os.path.join(HOME, "versions")                # the last few releases, for `shushkit rollback`
 _RELEASE_FILES = ("shushkit-gateway.py", "shushkit-mask.py", "shushkit-mcp.py", "names.txt", "mask-rules.json", "lang")
 KEEP_VERSIONS = 4
@@ -2413,10 +2430,8 @@ def rollback(target=None):
 # ── the front: what a client hears when no gateway is running (off by default: "front": true) ──
 ALIVE = os.path.join(HOME, "gateway.alive")              # every running gateway holds a shared lock on it
 FRONT_GRACE = 12          # seconds a gateway may be away (a restart) before clients are told it is down
-FRONT_DOWN = ("Shushkit's gateway is not running, so nothing was sent to the AI. The background service starts it "
-              "again on its own; send your message once more in a moment. If this keeps happening, run "
-              "`shushkit status` in a terminal (the log is ~/.shushkit/gateway.log), or turn Shushkit off with "
-              "/shushkit:off.")
+FRONT_DOWN = ("Shushkit's gateway could not be started, so nothing was sent: run `shushkit on` in a terminal, "
+              "then send your message again.")
 
 
 def _hold_alive():
@@ -2442,16 +2457,27 @@ def _hold_alive():
 _ours_seen = {}
 
 
+_ALIVE_CHECK = threading.Lock()
+
+
 def _gateway_alive():
-    """Is a gateway running? Its lock on ALIVE says so; gateway.pid covers releases from before that lock."""
+    """Is a gateway running? Its lock on ALIVE says so; gateway.pid covers releases from before that lock.
+    Two checks at once hold the lock for each other for a moment (the front answers many requests in threads):
+    the checks in this process take turns, and a lock held by another checker is asked about again."""
     try:
         os.makedirs(HOME, mode=0o700, exist_ok=True)
-        with open(ALIVE, "a") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return True
-            fcntl.flock(f, fcntl.LOCK_UN)
+        with _ALIVE_CHECK:
+            for i in range(4):
+                with open(ALIVE, "a") as f:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        if i == 3:
+                            return True          # held all along: a gateway holds it
+                        time.sleep(0.01 * (i + 1))
+                        continue
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                    break
     except OSError:
         return True                                      # can't tell: then the front stays out of the way
     try:
@@ -2488,8 +2514,13 @@ class _FrontHandler(http.server.BaseHTTPRequestHandler):
                     break
                 left -= len(chunk)
         alive = _gateway_alive()
+        model = not urllib.parse.urlparse(self.path).path.startswith("/shushkit/")
+        if model and not alive:
+            if time.time() - _KNOCK[0] > FRONT_GRACE * 4:
+                self.front.since = time.time()          # a new start is under way: retry, don't call it down yet
+            _KNOCK[0] = time.time()                      # the service starts the gateway for it
         down = not alive and self.front.away() >= FRONT_GRACE
-        if urllib.parse.urlparse(self.path).path.startswith("/shushkit/"):
+        if not model:
             obj, retry = {"front": True, "gateway": "down" if not alive else "running", "id": self.front.id}, "false"
         elif down:
             obj, retry = {"type": "error", "error": {"type": "api_error", "message": FRONT_DOWN}}, "false"
@@ -2696,7 +2727,7 @@ def supervise():
         sig = _code_sig()
         state = _probe(timeout=3)
         misses = misses + 1 if state == "gone" else 0    # slow is not gone: a busy machine must not cost it
-        down = misses >= 2 and _in_use()
+        down = misses >= 2 and (_in_use() or _still_used())
         changed = sig != acted and sig == last           # changed, and not still being copied
         if changed:
             archive_release()                            # the release just copied in, kept for a rollback
@@ -2920,6 +2951,7 @@ def turn_on(auto=False):
         if auto:
             return False
         sys.exit("the gateway did not start; see ~/.shushkit/gateway.log. Settings left unchanged.")
+    _here_on_again()
 
     def fn(d, p):
         env = d.get("env") or {}
@@ -2948,7 +2980,85 @@ def turn_on(auto=False):
     return True
 
 
+HERE_OFF = os.path.join(HOME, "here-off.json")           # folder settings file -> the direct address we put in it
+
+
+def _here_off():
+    try:
+        with open(HERE_OFF, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _note_here_off(p, url):
+    d = _here_off()
+    if url is None:
+        d.pop(p, None)
+    else:
+        d[p] = url
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    with open(HERE_OFF, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2)
+
+
+def _direct():
+    """Where a session goes without Shushkit: the address that was there before us, or Anthropic."""
+    return (_global_config().get("gateway_upstream") or UPSTREAM).rstrip("/")
+
+
+def _here_on_again():
+    """`shushkit on --here` in a folder turned off with `off --here`: take that out first."""
+    if "--here" not in sys.argv:
+        return
+    p = os.path.realpath(LOCAL)
+    was = _here_off().get(p)
+    if not was:
+        return
+
+    def fn(d, _p):
+        env = d.get("env") or {}
+        if env.get("ANTHROPIC_BASE_URL") != was:
+            return False
+        del env["ANTHROPIC_BASE_URL"]
+        if not env:
+            d.pop("env", None)
+        return True
+    _edit_settings(fn, [os.path.abspath(LOCAL)])
+    _note_here_off(p, None)
+
+
+def _off_here():
+    """`shushkit off --here`: sessions opened in this folder go to the AI directly, whatever the other settings
+    say (a folder's .claude/settings.local.json comes before the user's settings). Shushkit stays on elsewhere."""
+    p = os.path.abspath(LOCAL)
+    key = os.path.join(os.path.realpath(os.getcwd()), LOCAL)
+    direct = _direct()
+
+    def fn(d, _p):
+        env = d.setdefault("env", {})
+        cur = env.get("ANTHROPIC_BASE_URL")
+        if cur == direct:
+            return False
+        if cur and cur not in (_url(), _ours().get(p, 0)):
+            sys.exit(f"{p} already sends Claude Code to {cur}; left as it is.")
+        env["ANTHROPIC_BASE_URL"] = direct
+        return True
+    _edit_settings(fn, [p] if os.path.exists(p) else None)
+    if p in _ours():
+        _note_ours(p, None)
+    _note_here_off(key, direct)
+    if subprocess.run(["git", "check-ignore", "-q", LOCAL], stderr=subprocess.DEVNULL).returncode == 1:
+        print(f"note: {LOCAL} is not git-ignored here; don't commit it.")
+    print(f"off here: new Claude Code sessions in {os.getcwd()} talk to the AI directly; Shushkit stays on "
+          f"elsewhere. Sessions open here now keep their connection (it goes on working). `shushkit on --here` "
+          f"undoes this.")
+
+
 def turn_off(everywhere=None):
+    if everywhere is None and "--here" in sys.argv:
+        return _off_here()
     ours = _ours()
     everywhere = "--everywhere" in sys.argv if everywhere is None else everywhere
     files = [p for p in ours if os.path.exists(p)] if everywhere else None
@@ -2974,7 +3084,8 @@ def turn_off(everywhere=None):
     if files is None or files:
         _edit_settings(fn, files)
     left = [p for p in _ours() if os.path.exists(p)]
-    print("off: new Claude Code sessions talk to Anthropic directly." if not left else
+    print("off: new Claude Code sessions talk to Anthropic directly. Sessions open now keep going through the "
+          "gateway, which goes on serving them." if not left else
           "still on for:\n  " + "\n  ".join(left) + "\n`shushkit off --everywhere` turns these off too.")
 
 
@@ -4915,6 +5026,10 @@ def _session_route():
                          "session" + (f" ({mine} sets it to an empty value)" if in_file == "" else "") +
                          ", so they go straight to the AI unmasked.")
     if here:
+        folder = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        if _here_off().get(os.path.join(os.path.realpath(folder), LOCAL)) == here.rstrip("/"):
+            return "offhere", ("Shushkit is off in this folder on purpose (`shushkit off --here`): this session's "
+                               "requests go to the AI directly. `shushkit on --here` undoes it.")
         host = urllib.parse.urlparse(here).hostname or here
         return "other", f"This session's requests are NOT going through Shushkit: they go to {host}."
     if in_file == _url():
@@ -4935,6 +5050,8 @@ def statusline():
         print("⚠ Shushkit gateway not running")
     elif kind in ("empty", "other", "elsewhere"):
         print("⚠ Shushkit: this session is NOT going through it")
+    elif kind == "offhere":
+        print("Shushkit off in this folder")
     elif kind == "before":
         print("⚠ Shushkit: open a new session")
     else:

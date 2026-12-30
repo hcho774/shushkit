@@ -162,7 +162,7 @@ try:
     time.sleep(G.FRONT_GRACE + 0.2)
     r = post()
     check("after the grace: 503, not to be retried, says the gateway is down", r[0] == 503 and r[1] == "false"
-          and "gateway is not running" in (r[2] or "") and "nothing was sent" in (r[2] or ""), r)
+          and "could not be started" in (r[2] or "") and "nothing was sent" in (r[2] or "") and "shushkit on" in (r[2] or ""), r)
     check("…within a second", r[3] < 1.0, r[3])
     check("status from the front is not a gateway's", G.status(PORT) is None)
     check("…the service sees no gateway (it starts one)", G._probe(PORT, timeout=1) == "gone")

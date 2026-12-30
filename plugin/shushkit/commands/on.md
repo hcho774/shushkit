@@ -1,7 +1,9 @@
 ---
-description: Turn Shushkit's gateway on, so everything sent to the AI is masked (from the next session)
+description: Turn Shushkit's gateway on (everywhere, or `here` for a folder turned off with off --here)
 allowed-tools: Bash(shushkit on:*)
 ---
-!`shushkit on 2>&1`
+The user asked: $ARGUMENTS
 
-Tell the user in their language, briefly: it's on for sessions opened from now on, so they should open a new session; Remote Control and /feedback are unavailable while it is on.
+If the user means this folder or chat only ("here", "여기"), run `shushkit on --here`; otherwise run `shushkit on`.
+
+Tell the user in their language, briefly, what it printed: it's on for sessions opened from now on, so they should open a new session; Remote Control and /feedback are unavailable while it is on.

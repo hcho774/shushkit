@@ -110,8 +110,9 @@ session after it (you'll see a note). Then check it:
 
 ```
 shushkit test           # made-up personal data in a prompt, a file and a command → PASS or FAIL
-shushkit off            # turn the gateway off (it stays off)
+shushkit off            # new sessions go to the AI directly (open ones keep being served)
 shushkit on --here      # or: only this project folder; also covers apps that run Claude Code for you
+shushkit off --here     # off for this folder only; on everywhere else (`on --here` undoes it)
 ```
 
 It works with your existing login, subscription or API key. While it is on, Claude Code's
@@ -203,6 +204,13 @@ it, so the model only ever sees tokens. What it doesn't do or can break:
 - Your full email address is masked by the usual rules whatever these say, and stays a token in tool calls.
 - Turning one on or off changes the system prompt once, so the next request isn't served from the prompt cache.
 - A file or MCP server that receives the real path gets the real path; only the model doesn't.
+
+## Turning it off never cuts a session off
+
+`shushkit off` changes what new sessions use. Sessions already open keep the gateway's address for as long as
+they live, so the gateway keeps serving them: the background service starts it again whenever it stops while it
+was used in the last 30 days, or as soon as a request arrives for it. `shushkit off --here` turns it off for one
+folder (and the chats that run there) while it stays on everywhere else; `shushkit on --here` undoes that.
 
 ## Names in data, by where they sit (off by default)
 
